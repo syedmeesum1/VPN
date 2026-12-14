@@ -36,6 +36,51 @@ jobs:
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android
 
+      - name: Generate Android launcher icon from logo.png
+        working-directory: app
+        run: |
+          pip3 install --quiet pillow
+          python3 - << 'PYEOF'
+          import os
+          from PIL import Image
+
+          logo = Image.open('www/logo.png').convert('RGBA')
+          bg_color = (11, 15, 25, 255) # #0B0F19
+
+          # Legacy + round icons (48..192) and adaptive foreground/background (108..432)
+          sizes = {
+              'mipmap-mdpi': (48, 108),
+              'mipmap-hdpi': (72, 162),
+              'mipmap-xhdpi': (96, 216),
+              'mipmap-xxhdpi': (144, 324),
+              'mipmap-xxxhdpi': (192, 432),
+          }
+
+          res_dir = 'android/app/src/main/res'
+          for folder, (legacy_sz, fg_sz) in sizes.items():
+              out_dir = os.path.join(res_dir, folder)
+              os.makedirs(out_dir, exist_ok=True)
+
+              # 1. Legacy & round icon: logo centered on #0B0F19
+              pad = int(legacy_sz * 0.16)
+              resized = logo.resize((legacy_sz - 2 * pad, legacy_sz - 2 * pad), Image.LANCZOS)
+              canvas = Image.new('RGBA', (legacy_sz, legacy_sz), bg_color)
+              canvas.paste(resized, (pad, pad), resized)
+              canvas.save(os.path.join(out_dir, 'ic_launcher.png'))
+              canvas.save(os.path.join(out_dir, 'ic_launcher_round.png'))
+
+              # 2. Adaptive foreground (logo in safe 66% center) & background
+              fg_pad = int(fg_sz * 0.22)
+              fg_resized = logo.resize((fg_sz - 2 * fg_pad, fg_sz - 2 * fg_pad), Image.LANCZOS)
+              fg_canvas = Image.new('RGBA', (fg_sz, fg_sz), (0, 0, 0, 0))
+              fg_canvas.paste(fg_resized, (fg_pad, fg_pad), fg_resized)
+              fg_canvas.save(os.path.join(out_dir, 'ic_launcher_foreground.png'))
+
+              bg_canvas = Image.new('RGBA', (fg_sz, fg_sz), bg_color)
+              bg_canvas.save(os.path.join(out_dir, 'ic_launcher_background.png'))
+          PYEOF
+          [ -f android/app/src/main/res/values/ic_launcher_background.xml ] && sed -i 's/#[0-9A-Fa-f]\{6,8\}/#0B0F19/g' android/app/src/main/res/values/ic_launcher_background.xml || true
+
       - name: Configure WireGuard plugin & minSdk
         working-directory: app
         run: |
