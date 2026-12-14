@@ -409,18 +409,26 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     private boolean hasInternetThroughTunnel() {
-        try {
-            URL url = new URL("https://clients3.google.com/generate_204");
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(4500);
-            conn.setInstanceFollowRedirects(false);
-            int code = conn.getResponseCode();
-            conn.disconnect();
-            return code >= 200 && code < 400;
-        } catch (Exception e) {
-            return false;
+        String[] urls = new String[]{
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://clients3.google.com/generate_204"
+        };
+        for (int attempt = 0; attempt < 3; attempt++) {
+            for (String target : urls) {
+                try {
+                    URL url = new URL(target);
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(4000);
+                    conn.setReadTimeout(4000);
+                    conn.setInstanceFollowRedirects(false);
+                    int code = conn.getResponseCode();
+                    conn.disconnect();
+                    if (code >= 200 && code < 400) return true;
+                } catch (Exception ignored) {}
+            }
+            try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
         }
+        return false;
     }
 
     private String injectWgExcludedApps(String cfg, List<String> excluded) {
@@ -464,10 +472,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     String[] allowedApps = computeOvpnAllowedApps(excluded);
                     OpenVPNService.Companion.startService(ctx, ovpnCfg, null, allowedApps);
 
-                    long deadline = System.currentTimeMillis() + 16000L;
+                    long deadline = System.currentTimeMillis() + 18000L;
                     while (System.currentTimeMillis() < deadline) {
                         if (isSystemVpnActive()) {
-                            Thread.sleep(600);
+                            Thread.sleep(1500);
                             if (!hasInternetThroughTunnel()) {
                                 OpenVPNService.Companion.stopService(ctx);
                                 ovpnMode = false;

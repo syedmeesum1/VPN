@@ -168,6 +168,7 @@ export default function App() {
   const lastRxRef = useRef(0);
   const lastTxRef = useRef(0);
   const reconnectingRef = useRef(false);
+  const busyRef = useRef(false);
 
   const activeProfile =
     profiles.find((p) => p.id === selectedId) || profiles[0] || null;
@@ -242,7 +243,7 @@ export default function App() {
             setRxSpeed(0);
             setTxSpeed(0);
           }
-          if (autoReconnect && shouldBeConnectedRef.current && !reconnectingRef.current && activeProfile) {
+          if (autoReconnect && shouldBeConnectedRef.current && !reconnectingRef.current && !busyRef.current && activeProfile) {
             reconnectingRef.current = true;
             setBusy(true);
             setSubstatus('Connection lost — reconnecting...');
@@ -467,6 +468,7 @@ export default function App() {
       Alert.alert('Error', 'Native VPN module is not available in Expo Go. Build APK first.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     try {
       if (connected) {
@@ -536,6 +538,7 @@ export default function App() {
       shouldBeConnectedRef.current = false;
       Alert.alert('VPN Error', err?.message || String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
