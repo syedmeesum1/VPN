@@ -101,6 +101,16 @@ jobs:
           # Add Google Maven Central mirror to avoid 429 rate limits on GitHub runners
           sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        mavenCentral()|g' android/build.gradle || true
 
+          # Add REQUEST_INSTALL_PACKAGES permission & ensure cache-path in file_paths.xml for in-app APK updates
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+          fi
+          FILE_PATHS="android/app/src/main/res/xml/file_paths.xml"
+          if [ -f "$FILE_PATHS" ] && ! grep -q "cache-path" "$FILE_PATHS"; then
+            sed -i 's|</paths>|    <cache-path name="apk_cache" path="." />\n</paths>|' "$FILE_PATHS"
+          fi
+
           # Register VpnPlugin in MainActivity.java
           MAIN_ACT="android/app/src/main/java/com/example/myvpn/MainActivity.java"
           if [ -f "$MAIN_ACT" ]; then

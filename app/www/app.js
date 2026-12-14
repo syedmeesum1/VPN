@@ -27,6 +27,24 @@ const bridge = (() => {
       if (!p) throw new Error('VPN native bridge unavailable');
       return p.registerWarp();
     },
+    async installUpdate(url, onProgress) {
+      const p = getCapPlugin();
+      if (!p || !p.installUpdate) {
+        window.open(url, '_blank');
+        return;
+      }
+      let handle = null;
+      if (p.addListener && onProgress) {
+        handle = await p.addListener('updateProgress', (data) => {
+          if (typeof data?.percent === 'number') onProgress(data.percent);
+        });
+      }
+      try {
+        await p.installUpdate({ url });
+      } finally {
+        if (handle && handle.remove) handle.remove();
+      }
+    },
     async connect(payload) {
       const p = getCapPlugin();
       if (!p) throw new Error('VPN native bridge unavailable');
@@ -553,9 +571,29 @@ async function checkForUpdates() {
     const updateNowBtn = document.getElementById('update-now-btn');
     const updateLaterBtn = document.getElementById('update-later-btn');
 
-    const triggerDownload = () => {
-      if (bridge.openExternal) bridge.openExternal(downloadUrl);
-      else window.open(downloadUrl, '_blank');
+    const triggerDownload = async () => {
+      if (bridge.openExternal) {
+        bridge.openExternal(downloadUrl);
+        return;
+      }
+      if (bridge.installUpdate) {
+        updateNowBtn.disabled = true;
+        updateLaterBtn.disabled = true;
+        updateNowBtn.textContent = 'Downloading... 0%';
+        try {
+          await bridge.installUpdate(downloadUrl, (pct) => {
+            updateNowBtn.textContent = `Downloading... ${pct}%`;
+          });
+          updateNowBtn.textContent = 'Installing...';
+        } catch (err) {
+          showToast(err?.message || String(err));
+          updateNowBtn.disabled = false;
+          updateLaterBtn.disabled = false;
+          updateNowBtn.textContent = 'Update Now';
+        }
+        return;
+      }
+      window.open(downloadUrl, '_blank');
     };
 
     textEl.textContent = `New update ${tag} available!`;

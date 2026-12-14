@@ -2,8 +2,12 @@ package com.example.myvpn;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.net.Uri;
 import android.net.VpnService;
+import android.os.Build;
+import android.provider.Settings;
 import androidx.activity.result.ActivityResult;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -17,6 +21,9 @@ import com.wireguard.config.Config;
 import com.wireguard.crypto.KeyPair;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -165,6 +172,93 @@ public class VpnPlugin extends Plugin {
                 res.put("region", "Free • Auto");
                 res.put("config", wgConf);
                 call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        String apkUrl = call.getString("url");
+        if (apkUrl == null || apkUrl.trim().isEmpty()) {
+            call.reject("No APK URL provided");
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !getContext().getPackageManager().canRequestPackageInstalls()) {
+            Intent permIntent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + getContext().getPackageName())
+            );
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(permIntent);
+            call.reject("Allow 'Install unknown apps' for MyVPN, then tap Update Now again.");
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                String currentUrl = apkUrl;
+                HttpURLConnection conn = null;
+                for (int i = 0; i < 6; i++) {
+                    URL u = new URL(currentUrl);
+                    conn = (HttpURLConnection) u.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    int status = conn.getResponseCode();
+                    if (status == HttpURLConnection.HTTP_MOVED_TEMP
+                            || status == HttpURLConnection.HTTP_MOVED_PERM
+                            || status == HttpURLConnection.HTTP_SEE_OTHER
+                            || status == 307 || status == 308) {
+                        String next = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (next == null) break;
+                        currentUrl = next;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null || conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+                    int code = conn != null ? conn.getResponseCode() : -1;
+                    call.reject("Download failed (HTTP " + code + ")");
+                    return;
+                }
+
+                int total = conn.getContentLength();
+                File apkFile = new File(getContext().getCacheDir(), "MyVPN-update.apk");
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(apkFile)) {
+                    byte[] buf = new byte[16384];
+                    long downloaded = 0;
+                    int lastPct = -1;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (total > 0) {
+                            int pct = (int) ((downloaded * 100L) / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                notifyListeners("updateProgress", new JSObject().put("percent", pct));
+                            }
+                        }
+                    }
+                }
+
+                Uri contentUri = FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    apkFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(installIntent);
+                call.resolve();
             } catch (Exception e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : e.toString());
             }
