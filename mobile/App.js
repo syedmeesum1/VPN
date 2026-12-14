@@ -6,6 +6,7 @@ import {
   DeviceEventEmitter,
   FlatList,
   Image,
+  Linking,
   Modal,
   NativeModules,
   Platform,
@@ -245,7 +246,11 @@ export default function App() {
   }
 
   async function handleInstallUpdate() {
-    if (!updateInfo || !VpnModule?.installUpdate) return;
+    if (!updateInfo) return;
+    if (!VpnModule?.installUpdate) {
+      Linking.openURL(updateInfo.url);
+      return;
+    }
     setUpdating(true);
     setUpdatePct(0);
     try {
@@ -254,6 +259,35 @@ export default function App() {
       Alert.alert('Update', err?.message || String(err));
     } finally {
       setUpdating(false);
+    }
+  }
+
+  async function addFreeServers() {
+    if (!VpnModule?.registerWarp) {
+      Alert.alert('Error', 'Native VPN module is not available.');
+      return;
+    }
+    try {
+      const base = await VpnModule.registerWarp();
+      const variants = [
+        { suffix: '2408', label: 'Cloudflare WARP (Port 2408)', region: 'Auto • Fast', ep: '162.159.193.10:2408' },
+        { suffix: '4500', label: 'Cloudflare WARP (Port 4500)', region: 'Auto • Alt 1', ep: '162.159.192.8:4500' },
+        { suffix: '500', label: 'Cloudflare WARP (Port 500)', region: 'Auto • Alt 2', ep: '162.159.192.8:500' },
+        { suffix: '1701', label: 'Cloudflare WARP (Port 1701)', region: 'Auto • Alt 3', ep: '162.159.195.1:1701' },
+        { suffix: '854', label: 'Cloudflare WARP (Port 854)', region: 'Auto • Alt 4', ep: '162.159.192.1:854' },
+      ];
+      const generated = variants.map((v) => ({
+        id: `warp-${v.suffix}-${Date.now()}`,
+        name: v.label,
+        region: v.region,
+        config: base.config.replace(/^(Endpoint\s*=\s*).*$/im, `$1${v.ep}`),
+      }));
+      const customOnly = profiles.filter((p) => !String(p.id).startsWith('warp-'));
+      const merged = [...generated, ...customOnly];
+      await persistProfiles(merged, generated[0].id);
+      Alert.alert('Ready', '5 free WARP servers added!');
+    } catch (err) {
+      Alert.alert('Error', err?.message || String(err));
     }
   }
 
@@ -488,9 +522,14 @@ export default function App() {
         <View style={styles.content}>
           <View style={[styles.rowBetween, { marginBottom: 14 }]}>
             <Text style={styles.pageTitle}>Servers</Text>
-            <TouchableOpacity style={styles.btnPrimary} onPress={() => openEditor()}>
-              <Text style={styles.btnPrimaryText}>+ Add</Text>
-            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity style={styles.btnSecondary} onPress={addFreeServers}>
+                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 13 }}>⚡ Free</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.btnPrimary} onPress={() => openEditor()}>
+                <Text style={styles.btnPrimaryText}>+ Add</Text>
+              </TouchableOpacity>
+            </View>
           </View>
           <FlatList
             data={profiles}
