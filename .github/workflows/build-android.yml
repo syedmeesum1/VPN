@@ -44,7 +44,7 @@ jobs:
         run: |
           sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        mavenCentral()|g' build.gradle || true
           chmod +x gradlew
-          ./gradlew assembleRelease -x lintVitalAnalyzeRelease
+          ./gradlew assembleRelease -x lintVitalAnalyzeRelease || ./gradlew assembleRelease -x lintVitalAnalyzeRelease
           cp app/build/outputs/apk/release/app-release.apk ../MyVPN.apk
 
       - name: Publish GitHub Release automatically
