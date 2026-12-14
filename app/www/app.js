@@ -75,6 +75,9 @@ const state = {
   selectedId: null,
   connected: false,
   busy: false,
+  shouldBeConnected: false,
+  autoReconnect: localStorage.getItem('myvpn_auto_reconnect') !== 'false',
+  reconnecting: false,
   connectedAt: null,
   lastRx: 0,
   lastTx: 0,
@@ -367,8 +370,19 @@ function startPolling() {
   stopPolling(false);
   if (!state.connectedAt) state.connectedAt = Date.now();
   state.pollTimer = setInterval(async () => {
-    if (!state.connected) return;
+    if (!state.connected) {
+      await maybeAutoReconnect();
+      return;
+    }
     try {
+      const currentStatus = await bridge.status();
+      if (currentStatus !== 'UP') {
+        state.connected = false;
+        stopPolling(false);
+        renderDashboard();
+        await maybeAutoReconnect();
+        return;
+      }
       const s = await bridge.stats();
       const rxDelta = Math.max(0, (s.rx || 0) - state.lastRx);
       const txDelta = Math.max(0, (s.tx || 0) - state.lastTx);
@@ -383,6 +397,47 @@ function startPolling() {
     }
     renderDashboard();
   }, 1000);
+}
+
+async function maybeAutoReconnect() {
+  if (!state.autoReconnect || !state.shouldBeConnected || state.busy || state.reconnecting) {
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    substatusEl.textContent = 'Network offline — waiting to reconnect...';
+    return;
+  }
+  const p = activeProfile();
+  if (!p) return;
+
+  state.reconnecting = true;
+  state.busy = true;
+  substatusEl.textContent = 'Connection lost — reconnecting...';
+  renderDashboard();
+  try {
+    await bridge.connect({
+      config: p.config,
+      username: p.username || '',
+      password: p.password || '',
+    });
+    const s = await bridge.status();
+    state.connected = s === 'UP';
+    if (state.connected) {
+      state.connectedAt = Date.now();
+      startPolling();
+      showToast('VPN reconnected automatically!');
+    }
+  } catch {
+    // Keep polling/waiting for next online event or retry
+  } finally {
+    state.busy = false;
+    state.reconnecting = false;
+    renderDashboard();
+    renderServers();
+    if (state.autoReconnect && state.shouldBeConnected && !state.connected) {
+      setTimeout(maybeAutoReconnect, 5000);
+    }
+  }
 }
 
 function stopPolling(reset = true) {
@@ -420,8 +475,10 @@ async function toggleVpn() {
   renderDashboard();
   try {
     if (state.connected) {
+      state.shouldBeConnected = false;
       await bridge.disconnect();
     } else {
+      state.shouldBeConnected = true;
       let p = activeProfile();
       if (!p) {
         if (bridge.fetchVpnGate) {
@@ -451,9 +508,11 @@ async function toggleVpn() {
       state.connectedAt = Date.now();
       startPolling();
     } else {
+      state.shouldBeConnected = false;
       stopPolling(true);
     }
   } catch (err) {
+    state.shouldBeConnected = false;
     showToast(err?.message || String(err));
   } finally {
     state.busy = false;
@@ -465,6 +524,21 @@ async function toggleVpn() {
 // Event listeners
 powerBtn.addEventListener('click', toggleVpn);
 activeServerCard.addEventListener('click', () => switchTab('servers'));
+
+const autoReconnectToggle = document.getElementById('auto-reconnect-toggle');
+if (autoReconnectToggle) {
+  autoReconnectToggle.checked = state.autoReconnect;
+  autoReconnectToggle.addEventListener('change', () => {
+    state.autoReconnect = autoReconnectToggle.checked;
+    localStorage.setItem('myvpn_auto_reconnect', String(state.autoReconnect));
+  });
+}
+
+window.addEventListener('online', () => {
+  if (state.autoReconnect && state.shouldBeConnected && !state.connected) {
+    maybeAutoReconnect();
+  }
+});
 document.getElementById('btn-add-server').addEventListener('click', () => openModal());
 document.getElementById('btn-free-servers').addEventListener('click', async () => {
   const btn = document.getElementById('btn-free-servers');
