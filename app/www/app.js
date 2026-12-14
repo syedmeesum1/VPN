@@ -547,12 +547,28 @@ async function checkForUpdates() {
     const banner = document.getElementById('update-banner');
     const textEl = document.getElementById('update-text');
     const btnEl = document.getElementById('update-btn');
-    textEl.textContent = `New update ${tag} available!`;
-    btnEl.onclick = () => {
+    const modal = document.getElementById('update-modal');
+    const modalTitleEl = document.getElementById('update-modal-title');
+    const modalDescEl = document.getElementById('update-modal-desc');
+    const updateNowBtn = document.getElementById('update-now-btn');
+    const updateLaterBtn = document.getElementById('update-later-btn');
+
+    const triggerDownload = () => {
       if (bridge.openExternal) bridge.openExternal(downloadUrl);
       else window.open(downloadUrl, '_blank');
     };
+
+    textEl.textContent = `New update ${tag} available!`;
+    btnEl.onclick = triggerDownload;
     banner.classList.remove('hidden');
+
+    if (modal) {
+      modalTitleEl.textContent = `Update Available (${tag})`;
+      modalDescEl.textContent = `You are on v${currentVersion}. Tap Update Now to download ${tag}.`;
+      updateNowBtn.onclick = triggerDownload;
+      updateLaterBtn.onclick = () => modal.classList.add('hidden');
+      modal.classList.remove('hidden');
+    }
   } catch {
     // ignore offline / no-release errors
   }
