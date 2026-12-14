@@ -282,7 +282,7 @@ function renderServers() {
         </svg>
       </div>
       <div class="summary-info">
-        <div class="summary-name">${escapeHtml(p.name)}<span class="tag">${escapeHtml(p.region)}</span></div>
+        <div class="summary-name">${countryFlag(p.countryCode)} ${escapeHtml(p.name)}<span class="tag">${escapeHtml(p.region)}</span></div>
         <div class="summary-meta">${escapeHtml(endpoint)} • ${escapeHtml(address)}</div>
       </div>
       ${isLocked
@@ -303,6 +303,26 @@ function renderServers() {
       card.querySelector('.del-btn').addEventListener('click', () => deleteProfile(p));
     }
     serversListEl.appendChild(card);
+  }
+}
+
+function countryFlag(cc) {
+  if (!cc || cc.length !== 2) return '🌐';
+  return cc.toUpperCase().replace(/./g, (c) => String.fromCodePoint(127397 + c.charCodeAt(0)));
+}
+
+async function refreshPublicIp() {
+  const el = document.getElementById('ip-text');
+  if (!el) return;
+  try {
+    const res = await fetch('https://ipwho.is/');
+    if (!res.ok) return;
+    const d = await res.json();
+    if (d && d.ip) {
+      el.textContent = `${countryFlag(d.country_code)} ${d.country || 'Unknown'} • ${d.ip}`;
+    }
+  } catch {
+    // ignore offline
   }
 }
 
@@ -507,9 +527,11 @@ async function toggleVpn() {
     if (state.connected) {
       state.connectedAt = Date.now();
       startPolling();
+      refreshPublicIp();
     } else {
       state.shouldBeConnected = false;
       stopPolling(true);
+      refreshPublicIp();
     }
   } catch (err) {
     state.shouldBeConnected = false;
@@ -524,6 +546,7 @@ async function toggleVpn() {
 // Event listeners
 powerBtn.addEventListener('click', toggleVpn);
 activeServerCard.addEventListener('click', () => switchTab('servers'));
+document.getElementById('ip-bar')?.addEventListener('click', refreshPublicIp);
 
 const autoReconnectToggle = document.getElementById('auto-reconnect-toggle');
 if (autoReconnectToggle) {
@@ -689,6 +712,7 @@ async function checkForUpdates() {
 // Init
 (async function init() {
   checkForUpdates();
+  refreshPublicIp();
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') checkForUpdates();
   });

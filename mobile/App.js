@@ -21,6 +21,7 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
 
 const { VpnModule } = NativeModules;
@@ -29,6 +30,7 @@ const APP_VERSION = '1.0.0';
 const GITHUB_REPO = 'syedmeesum1/VPN';
 const PROFILES_KEY = 'myvpn_profiles_v1';
 const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
+const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
 
 const COLORS = {
   bg: '#0B0F19',
@@ -42,6 +44,11 @@ const COLORS = {
   text: '#F8FAFC',
   muted: '#94A3B8',
 };
+
+function countryFlag(cc) {
+  if (!cc || cc.length !== 2) return '🌐';
+  return cc.toUpperCase().replace(/./g, (c) => String.fromCodePoint(127397 + c.charCodeAt(0)));
+}
 
 function isOpenVpn(config) {
   return !/\[Interface\]/i.test(config || '') && (/\bremote\s+/i.test(config || '') || /<ca>/i.test(config || ''));
@@ -146,6 +153,16 @@ export default function App() {
   const [updating, setUpdating] = useState(false);
   const [updatePct, setUpdatePct] = useState(0);
 
+  // Public IP, Split Tunneling & QR Scanner
+  const [ipText, setIpText] = useState('Checking IP...');
+  const [excludedApps, setExcludedApps] = useState([]);
+  const [splitVisible, setSplitVisible] = useState(false);
+  const [installedApps, setInstalledApps] = useState([]);
+  const [appSearch, setAppSearch] = useState('');
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [qrVisible, setQrVisible] = useState(false);
+  const [camPerm, requestCamPerm] = useCameraPermissions();
+
   const shouldBeConnectedRef = useRef(false);
   const connectedAtRef = useRef(null);
   const lastRxRef = useRef(0);
@@ -170,6 +187,9 @@ export default function App() {
         }
         const ar = await AsyncStorage.getItem(AUTO_RECONNECT_KEY);
         if (ar !== null) setAutoReconnect(ar !== 'false');
+        const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
+        if (ex) setExcludedApps(JSON.parse(ex));
+        refreshPublicIp();
         let isUp = false;
         if (VpnModule) {
           const st = await VpnModule.status();
@@ -227,7 +247,7 @@ export default function App() {
             setBusy(true);
             setSubstatus('Connection lost — reconnecting...');
             try {
-              await VpnModule.connect(activeProfile.config);
+              await VpnModule.connect(activeProfile.config, excludedApps);
               const after = await VpnModule.status();
               if (after === 'UP') {
                 setConnected(true);
@@ -334,6 +354,9 @@ export default function App() {
         id: `vpngate-${ip.replace(/\./g, '-')}`,
         name: `${country} (${ip})`,
         region: `${cc} • ${speed} Mbps • ${ping}ms`,
+        countryCode: cc,
+        speedNum: parseFloat(speed) || 0,
+        pingNum: parseInt(ping, 10) || 9999,
         config: cfg,
       };
       if (/^\s*proto\s+tcp/im.test(cfg)) tcp.push(item);
@@ -342,6 +365,86 @@ export default function App() {
     const list = [...tcp, ...other].slice(0, 15);
     if (list.length === 0) throw new Error('No free VPNGate servers available right now.');
     return list;
+  }
+
+  async function refreshPublicIp() {
+    try {
+      const res = await fetch('https://ipwho.is/');
+      if (!res.ok) return;
+      const d = await res.json();
+      if (d?.ip) {
+        setIpText(`${countryFlag(d.country_code)} ${d.country || 'Unknown'} • ${d.ip}`);
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+
+  async function openSplitTunnel() {
+    setSplitVisible(true);
+    if (installedApps.length > 0 || !VpnModule?.getInstalledApps) return;
+    setLoadingApps(true);
+    try {
+      const list = await VpnModule.getInstalledApps();
+      setInstalledApps(list || []);
+    } catch (err) {
+      Alert.alert('Apps', err?.message || String(err));
+    } finally {
+      setLoadingApps(false);
+    }
+  }
+
+  async function toggleExcludedApp(pkg) {
+    const next = excludedApps.includes(pkg)
+      ? excludedApps.filter((p) => p !== pkg)
+      : [...excludedApps, pkg];
+    setExcludedApps(next);
+    await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(next));
+  }
+
+  async function openQrScanner() {
+    if (!camPerm?.granted) {
+      const res = await requestCamPerm();
+      if (!res.granted) {
+        Alert.alert('Camera Permission', 'Allow camera access to scan WireGuard QR codes.');
+        return;
+      }
+    }
+    setQrVisible(true);
+  }
+
+  function handleBarCodeScanned({ data }) {
+    setQrVisible(false);
+    const text = (data || '').trim();
+    if (!text.includes('[Interface]') && !isOpenVpn(text)) {
+      Alert.alert('Invalid QR', 'Scanned QR code is not a valid WireGuard/OpenVPN config.');
+      return;
+    }
+    setEditId(null);
+    setEditName('Scanned Server');
+    setEditRegion('QR Import');
+    setEditConfig(text);
+    setEditorVisible(true);
+  }
+
+  async function connectFastest() {
+    if (connected) {
+      Alert.alert('Connected', 'Disconnect first to switch to fastest server.');
+      return;
+    }
+    setLoadingFree(true);
+    try {
+      const list = await fetchVpnGateServers();
+      const sorted = [...list].sort((a, b) => (b.speedNum - a.speedNum) || (a.pingNum - b.pingNum));
+      const customOnly = profiles.filter((p) => !String(p.id).startsWith('vpngate-'));
+      const merged = [...sorted, ...customOnly];
+      await persistProfiles(merged, sorted[0].id);
+      setTab('connect');
+    } catch (err) {
+      Alert.alert('Error', err?.message || String(err));
+    } finally {
+      setLoadingFree(false);
+    }
   }
 
   async function addFreeServers() {
@@ -379,6 +482,7 @@ export default function App() {
         setTotalRx(0);
         setTotalTx(0);
         setSubstatus('Tap the button to secure your connection');
+        refreshPublicIp();
       } else {
         shouldBeConnectedRef.current = true;
         let target = activeProfile;
@@ -388,13 +492,14 @@ export default function App() {
           await persistProfiles(list, list[0].id);
           target = list[0];
         }
-        await VpnModule.connect(target.config);
+        await VpnModule.connect(target.config, excludedApps);
         const st = await VpnModule.status();
         const isUp = st === 'UP';
         setConnected(isUp);
         if (isUp) {
           connectedAtRef.current = Date.now();
           setSubstatus(isOpenVpn(target.config) ? 'Encrypted via OpenVPN' : 'Encrypted via WireGuard');
+          refreshPublicIp();
         } else {
           shouldBeConnectedRef.current = false;
         }
@@ -522,6 +627,15 @@ export default function App() {
             <Text style={styles.substatus}>{substatus}</Text>
           </View>
 
+          <TouchableOpacity
+            style={[styles.card, styles.rowBetween, { marginBottom: 12, paddingVertical: 11 }]}
+            onPress={refreshPublicIp}
+            activeOpacity={0.8}
+          >
+            <Text style={{ color: COLORS.muted, fontSize: 12.5 }}>{ipText}</Text>
+            <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 14 }}>↻</Text>
+          </TouchableOpacity>
+
           <View style={styles.statsRow}>
             <View style={[styles.card, styles.statCard]}>
               <Text style={styles.statTitle}>↓ DOWNLOAD</Text>
@@ -591,6 +705,22 @@ export default function App() {
               thumbColor="#fff"
             />
           </View>
+
+          <TouchableOpacity
+            style={[styles.card, styles.rowBetween, { marginTop: 12 }]}
+            onPress={openSplitTunnel}
+            activeOpacity={0.8}
+          >
+            <View style={{ flex: 1, paddingRight: 10 }}>
+              <Text style={styles.serverName}>Split Tunneling</Text>
+              <Text style={styles.serverMeta}>
+                {excludedApps.length === 0
+                  ? 'All apps use VPN (tap to bypass specific apps)'
+                  : `${excludedApps.length} app(s) bypassing VPN`}
+              </Text>
+            </View>
+            <Text style={styles.switchText}>Configure ›</Text>
+          </TouchableOpacity>
         </ScrollView>
       ) : (
         <View style={styles.content}>
@@ -600,11 +730,14 @@ export default function App() {
               <TouchableOpacity
                 disabled={loadingFree}
                 style={styles.btnSecondary}
-                onPress={addFreeServers}
+                onPress={connectFastest}
               >
-                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 13 }}>
-                  {loadingFree ? 'Loading...' : '⚡ Free'}
+                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12 }}>
+                  {loadingFree ? '...' : '⚡ Fastest'}
                 </Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.btnSecondary} onPress={openQrScanner}>
+                <Text style={{ color: COLORS.text, fontWeight: '700', fontSize: 12 }}>📷 QR</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.btnPrimary} onPress={() => openEditor()}>
                 <Text style={styles.btnPrimaryText}>+ Add</Text>
@@ -638,7 +771,9 @@ export default function App() {
                 >
                   <View style={styles.rowBetween}>
                     <View style={{ flex: 1 }}>
-                      <Text style={styles.serverName}>{item.name}</Text>
+                      <Text style={styles.serverName}>
+                        {countryFlag(item.countryCode)} {item.name}
+                      </Text>
                       <Text style={styles.serverMeta}>
                         {item.region} • {parseEndpoint(item.config)}
                       </Text>
@@ -715,6 +850,75 @@ export default function App() {
             </View>
           </View>
         </View>
+      </Modal>
+
+      {/* Split Tunneling Modal */}
+      <Modal visible={splitVisible} transparent animationType="slide">
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modal, { maxHeight: '80%' }]}>
+            <View style={[styles.rowBetween, { marginBottom: 10 }]}>
+              <Text style={styles.pageTitle}>Split Tunneling</Text>
+              <TouchableOpacity onPress={() => setSplitVisible(false)}>
+                <Text style={{ color: COLORS.accent, fontWeight: '700' }}>Done</Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={[styles.serverMeta, { marginBottom: 8 }]}>
+              Toggle ON apps that should bypass the VPN (reconnect to apply).
+            </Text>
+            <TextInput
+              style={[styles.input, { marginTop: 0, marginBottom: 10 }]}
+              placeholder="Search apps..."
+              placeholderTextColor={COLORS.muted}
+              value={appSearch}
+              onChangeText={setAppSearch}
+            />
+            {loadingApps ? (
+              <ActivityIndicator size="large" color={COLORS.accent} style={{ marginVertical: 24 }} />
+            ) : (
+              <FlatList
+                data={installedApps.filter((a) =>
+                  a.label.toLowerCase().includes(appSearch.toLowerCase()) ||
+                  a.packageName.toLowerCase().includes(appSearch.toLowerCase())
+                )}
+                keyExtractor={(item) => item.packageName}
+                renderItem={({ item }) => {
+                  const bypassed = excludedApps.includes(item.packageName);
+                  return (
+                    <View style={[styles.rowBetween, { paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: COLORS.border }]}>
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={{ color: COLORS.text, fontSize: 13.5, fontWeight: '600' }}>{item.label}</Text>
+                        <Text style={{ color: COLORS.muted, fontSize: 11 }}>{item.packageName}</Text>
+                      </View>
+                      <Switch
+                        value={bypassed}
+                        onValueChange={() => toggleExcludedApp(item.packageName)}
+                        trackColor={{ false: '#273248', true: COLORS.accent }}
+                        thumbColor="#fff"
+                      />
+                    </View>
+                  );
+                }}
+              />
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* QR Scanner Modal */}
+      <Modal visible={qrVisible} transparent={false} animationType="slide">
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#000' }}>
+          <View style={[styles.rowBetween, { padding: 16, backgroundColor: COLORS.bg }]}>
+            <Text style={styles.pageTitle}>Scan WireGuard QR</Text>
+            <TouchableOpacity onPress={() => setQrVisible(false)}>
+              <Text style={{ color: COLORS.accent, fontWeight: '700' }}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          <CameraView
+            style={{ flex: 1 }}
+            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+            onBarcodeScanned={handleBarCodeScanned}
+          />
+        </SafeAreaView>
       </Modal>
 
       {/* Auto-Update Modal */}

@@ -55,9 +55,19 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 4. Add FileProvider to AndroidManifest.xml for in-app APK updates
+  // 4. Add FileProvider & <queries> to AndroidManifest.xml
   config = withAndroidManifest(config, (cfg) => {
-    const app = cfg.modResults.manifest.application?.[0];
+    const manifest = cfg.modResults.manifest;
+    manifest.queries = manifest.queries || [];
+    manifest.queries.push({
+      intent: [
+        {
+          action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+          category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+        },
+      ],
+    });
+    const app = manifest.application?.[0];
     if (app) {
       app.provider = app.provider || [];
       const hasFp = app.provider.some(

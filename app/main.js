@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -11,6 +11,9 @@ const OPENVPN_EXE = 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe';
 
 let openvpnProc = null;
 let openvpnConnected = false;
+let mainWin = null;
+let tray = null;
+let isQuitting = false;
 
 function execFileAsync(file, args) {
   return new Promise((resolve) => {
@@ -69,6 +72,46 @@ function createWindow() {
 
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'www', 'index.html'));
+  win.on('close', (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+  mainWin = win;
+}
+
+function createTray() {
+  const iconPath = path.join(__dirname, 'www', 'logo.png');
+  const img = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  tray = new Tray(img);
+  tray.setToolTip('MyVPN');
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Open MyVPN',
+      click: () => {
+        if (mainWin) {
+          mainWin.show();
+          mainWin.focus();
+        }
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('double-click', () => {
+    if (mainWin) {
+      mainWin.show();
+      mainWin.focus();
+    }
+  });
 }
 
 ipcMain.handle('app:getVersion', () => app.getVersion());
@@ -195,6 +238,7 @@ ipcMain.handle('vpngate:fetch', async () => {
       id: `vpngate-${ip.replace(/\./g, '-')}`,
       name: `${country} (${ip})`,
       region: `${cc} • ${speedMbps} Mbps • ${ping}ms`,
+      countryCode: cc,
       config: cfg,
       username: '',
       password: '',
@@ -446,12 +490,14 @@ ipcMain.handle('vpn:stats', async () => {
 
 app.whenReady().then(() => {
   createWindow();
+  createTray();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
   if (openvpnProc) {
     try { openvpnProc.kill(); } catch {}
   }

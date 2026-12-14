@@ -3,6 +3,8 @@ package com.example.myvpn;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -19,6 +21,8 @@ import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
+import com.facebook.react.bridge.ReadableArray;
+import com.facebook.react.bridge.WritableArray;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 import com.tim.openvpn.configuration.OpenVPNConfig;
@@ -38,12 +42,18 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import org.json.JSONObject;
 
 public class VpnModule extends ReactContextBaseJavaModule {
     private static final int REQ_VPN = 1001;
     private GoBackend backend;
     private String pendingConfig;
+    private List<String> pendingExcluded = Collections.emptyList();
     private Promise pendingPromise;
     private boolean ovpnMode = false;
     private long ovpnBaseRx = 0L;
@@ -68,10 +78,11 @@ public class VpnModule extends ReactContextBaseJavaModule {
             pendingPromise = null;
             pendingConfig = null;
             if (resultCode == Activity.RESULT_OK && cfg != null) {
-                startTunnel(cfg, p);
+                startTunnel(cfg, pendingExcluded, p);
             } else {
                 p.reject("DENIED", "VPN permission denied");
             }
+            pendingExcluded = Collections.emptyList();
         }
     };
 
@@ -93,10 +104,17 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void connect(String cfg, Promise promise) {
+    public void connect(String cfg, ReadableArray excludedApps, Promise promise) {
         if (cfg == null || cfg.trim().isEmpty()) {
             promise.reject("ARG", "No WireGuard config provided");
             return;
+        }
+        List<String> excluded = new ArrayList<>();
+        if (excludedApps != null) {
+            for (int i = 0; i < excludedApps.size(); i++) {
+                String pkg = excludedApps.getString(i);
+                if (pkg != null && !pkg.trim().isEmpty()) excluded.add(pkg.trim());
+            }
         }
         Activity activity = getCurrentActivity();
         if (activity == null) {
@@ -106,11 +124,43 @@ public class VpnModule extends ReactContextBaseJavaModule {
         Intent prepare = VpnService.prepare(activity);
         if (prepare != null) {
             pendingConfig = cfg;
+            pendingExcluded = excluded;
             pendingPromise = promise;
             activity.startActivityForResult(prepare, REQ_VPN);
         } else {
-            startTunnel(cfg, promise);
+            startTunnel(cfg, excluded, promise);
         }
+    }
+
+    @ReactMethod
+    public void getInstalledApps(Promise promise) {
+        new Thread(() -> {
+            try {
+                ReactApplicationContext ctx = getReactApplicationContext();
+                PackageManager pm = ctx.getPackageManager();
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> infos = pm.queryIntentActivities(mainIntent, 0);
+                Set<String> seen = new HashSet<>();
+                List<WritableMap> items = new ArrayList<>();
+                String selfPkg = ctx.getPackageName();
+                for (ResolveInfo ri : infos) {
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg == null || pkg.equals(selfPkg) || !seen.add(pkg)) continue;
+                    String label = ri.loadLabel(pm).toString();
+                    WritableMap m = Arguments.createMap();
+                    m.putString("packageName", pkg);
+                    m.putString("label", label);
+                    items.add(m);
+                }
+                Collections.sort(items, (a, b) -> a.getString("label").compareToIgnoreCase(b.getString("label")));
+                WritableArray arr = Arguments.createArray();
+                for (WritableMap m : items) arr.pushMap(m);
+                promise.resolve(arr);
+            } catch (Exception e) {
+                promise.reject("APPS", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
     }
 
     @ReactMethod
@@ -333,7 +383,35 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }).start();
     }
 
-    private void startTunnel(String cfg, Promise promise) {
+    private String injectWgExcludedApps(String cfg, List<String> excluded) {
+        if (excluded == null || excluded.isEmpty()) return cfg;
+        String joined = String.join(", ", excluded);
+        if (cfg.matches("(?is).*ExcludedApplications\\s*=.*")) {
+            return cfg.replaceAll("(?im)^ExcludedApplications\\s*=.*$", "ExcludedApplications = " + joined);
+        }
+        return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nExcludedApplications = " + joined);
+    }
+
+    private String[] computeOvpnAllowedApps(List<String> excluded) {
+        if (excluded == null || excluded.isEmpty()) return new String[0];
+        ReactApplicationContext ctx = getReactApplicationContext();
+        PackageManager pm = ctx.getPackageManager();
+        Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+        mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> infos = pm.queryIntentActivities(mainIntent, 0);
+        Set<String> exSet = new HashSet<>(excluded);
+        List<String> allowed = new ArrayList<>();
+        String selfPkg = ctx.getPackageName();
+        for (ResolveInfo ri : infos) {
+            String pkg = ri.activityInfo.packageName;
+            if (pkg != null && !pkg.equals(selfPkg) && !exSet.contains(pkg) && !allowed.contains(pkg)) {
+                allowed.add(pkg);
+            }
+        }
+        return allowed.toArray(new String[0]);
+    }
+
+    private void startTunnel(String cfg, List<String> excluded, Promise promise) {
         new Thread(() -> {
             try {
                 if (isOpenVpnConfig(cfg)) {
@@ -343,7 +421,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
                     OpenVPNConfig ovpnCfg = new OpenVPNConfig("MyVPN", null, null, null, null, null, null, null, null, null, cfg);
-                    OpenVPNService.Companion.startService(ctx, ovpnCfg, null, new String[0]);
+                    String[] allowedApps = computeOvpnAllowedApps(excluded);
+                    OpenVPNService.Companion.startService(ctx, ovpnCfg, null, allowedApps);
 
                     long deadline = System.currentTimeMillis() + 16000L;
                     while (System.currentTimeMillis() < deadline) {
@@ -360,7 +439,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
 
                 ovpnMode = false;
-                Config config = Config.parse(new ByteArrayInputStream(cfg.getBytes(StandardCharsets.UTF_8)));
+                String finalCfg = injectWgExcludedApps(cfg, excluded);
+                Config config = Config.parse(new ByteArrayInputStream(finalCfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
 
                 // Verify WireGuard actually receives handshake/traffic within 4s so dead tunnels don't kill internet.
