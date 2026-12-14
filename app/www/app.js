@@ -689,6 +689,9 @@ async function checkForUpdates() {
 // Init
 (async function init() {
   checkForUpdates();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkForUpdates();
+  });
   const data = await bridge.loadProfiles();
   state.profiles = data.profiles || [];
   state.selectedId = data.selectedId || state.profiles[0]?.id || null;

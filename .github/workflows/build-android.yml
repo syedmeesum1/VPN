@@ -20,6 +20,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'app/package-lock.json'
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -131,12 +133,6 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk ../MyVPN.apk
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MyVPN-android-apk
-          path: app/MyVPN.apk
 
       - name: Publish GitHub Release automatically
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')

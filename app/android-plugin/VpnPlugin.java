@@ -232,7 +232,7 @@ public class VpnPlugin extends Plugin {
                 File apkFile = new File(getContext().getCacheDir(), "MyVPN-update.apk");
                 try (InputStream in = conn.getInputStream();
                      FileOutputStream out = new FileOutputStream(apkFile)) {
-                    byte[] buf = new byte[16384];
+                    byte[] buf = new byte[65536];
                     long downloaded = 0;
                     int lastPct = -1;
                     int n;
