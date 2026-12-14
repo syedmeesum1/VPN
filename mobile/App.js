@@ -159,19 +159,35 @@ export default function App() {
     (async () => {
       try {
         const raw = await AsyncStorage.getItem(PROFILES_KEY);
+        let loaded = [];
+        let loadedSel = null;
         if (raw) {
           const parsed = JSON.parse(raw);
-          setProfiles(parsed.profiles || []);
-          setSelectedId(parsed.selectedId || parsed.profiles?.[0]?.id || null);
+          loaded = parsed.profiles || [];
+          loadedSel = parsed.selectedId || loaded[0]?.id || null;
+          setProfiles(loaded);
+          setSelectedId(loadedSel);
         }
         const ar = await AsyncStorage.getItem(AUTO_RECONNECT_KEY);
         if (ar !== null) setAutoReconnect(ar !== 'false');
+        let isUp = false;
         if (VpnModule) {
           const st = await VpnModule.status();
           if (st === 'UP') {
+            isUp = true;
             setConnected(true);
             shouldBeConnectedRef.current = true;
             connectedAtRef.current = Date.now();
+          }
+        }
+        // Auto-load 15 free VPNGate OpenVPN TCP servers if user only has old WARP or no servers
+        const onlyWarp = loaded.length > 0 && loaded.every((p) => String(p.id).startsWith('warp-'));
+        if (!isUp && (loaded.length === 0 || onlyWarp)) {
+          try {
+            const list = await fetchVpnGateServers();
+            await persistProfiles(list, list[0].id);
+          } catch {
+            // ignore offline on startup
           }
         }
       } catch {
@@ -708,9 +724,22 @@ export default function App() {
             <Text style={[styles.pageTitle, { marginBottom: 6 }]}>
               Update Available ({updateInfo?.tag})
             </Text>
-            <Text style={[styles.serverMeta, { textAlign: 'center', marginBottom: 18 }]}>
+            <Text style={[styles.serverMeta, { textAlign: 'center', marginBottom: 14 }]}>
               You are on v{APP_VERSION}. Tap Update Now to download and install.
             </Text>
+            {updating && (
+              <View style={{ width: '100%', marginBottom: 16 }}>
+                <View style={styles.progressTrack}>
+                  <View style={[styles.progressFill, { width: `${Math.max(5, updatePct)}%` }]} />
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                  <ActivityIndicator size="small" color={COLORS.accent} />
+                  <Text style={{ color: COLORS.accent, fontSize: 12, fontWeight: '600' }}>
+                    {updatePct >= 100 ? 'Opening Android Installer...' : `Downloading ${updatePct}%`}
+                  </Text>
+                </View>
+              </View>
+            )}
             <View style={{ flexDirection: 'row', gap: 10, width: '100%' }}>
               <TouchableOpacity
                 disabled={updating}
@@ -875,5 +904,19 @@ const styles = StyleSheet.create({
     padding: 10,
     marginTop: 10,
     fontSize: 13,
+  },
+  progressTrack: {
+    width: '100%',
+    height: 8,
+    backgroundColor: COLORS.bg,
+    borderRadius: 999,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  progressFill: {
+    height: '100%',
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
   },
 });

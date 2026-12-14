@@ -362,6 +362,24 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 ovpnMode = false;
                 Config config = Config.parse(new ByteArrayInputStream(cfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
+
+                // Verify WireGuard actually receives handshake/traffic within 4s so dead tunnels don't kill internet.
+                long deadline = System.currentTimeMillis() + 4000L;
+                boolean gotRx = false;
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        if (getBackend().getStatistics(tunnel).totalRx() > 0) {
+                            gotRx = true;
+                            break;
+                        }
+                    } catch (Exception ignored) {}
+                    Thread.sleep(400);
+                }
+                if (!gotRx) {
+                    try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Servers -> Free (VPNGate) use karein!");
+                    return;
+                }
                 promise.resolve(true);
             } catch (Exception e) {
                 promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
