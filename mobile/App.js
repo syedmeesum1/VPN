@@ -1,0 +1,739 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  AppState,
+  DeviceEventEmitter,
+  FlatList,
+  Image,
+  Modal,
+  NativeModules,
+  Platform,
+  SafeAreaView,
+  ScrollView,
+  StatusBar as RNStatusBar,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { StatusBar } from 'expo-status-bar';
+
+const { VpnModule } = NativeModules;
+
+const APP_VERSION = '1.0.0';
+const GITHUB_REPO = 'syedmeesum1/VPN';
+const PROFILES_KEY = 'myvpn_profiles_v1';
+const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
+
+const COLORS = {
+  bg: '#0B0F19',
+  surface: '#131A2A',
+  surfaceAlt: '#1A2236',
+  border: '#1F293D',
+  accent: '#00D2B4',
+  blue: '#60A5FA',
+  amber: '#FBBF24',
+  red: '#F87171',
+  text: '#F8FAFC',
+  muted: '#94A3B8',
+};
+
+function parseWgField(config, key) {
+  const target = key.toLowerCase();
+  for (const raw of (config || '').split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith('[')) continue;
+    const idx = line.indexOf('=');
+    if (idx === -1) continue;
+    if (line.slice(0, idx).trim().toLowerCase() === target) {
+      return line.slice(idx + 1).trim();
+    }
+  }
+  return null;
+}
+
+function formatDuration(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${h}:${m}:${s}`;
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(2)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function formatSpeed(bps) {
+  if (bps < 1024) return `${Math.round(bps)} B/s`;
+  if (bps < 1024 ** 2) return `${(bps / 1024).toFixed(1)} KB/s`;
+  return `${(bps / 1024 ** 2).toFixed(2)} MB/s`;
+}
+
+function isNewerVersion(remote, local) {
+  const r = remote.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const l = local.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(r.length, l.length); i++) {
+    if ((r[i] || 0) > (l[i] || 0)) return true;
+    if ((r[i] || 0) < (l[i] || 0)) return false;
+  }
+  return false;
+}
+
+export default function App() {
+  const [tab, setTab] = useState('connect');
+  const [profiles, setProfiles] = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [autoReconnect, setAutoReconnect] = useState(true);
+  const [substatus, setSubstatus] = useState('Tap the button to secure your connection');
+
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [rxSpeed, setRxSpeed] = useState(0);
+  const [txSpeed, setTxSpeed] = useState(0);
+  const [totalRx, setTotalRx] = useState(0);
+  const [totalTx, setTotalTx] = useState(0);
+
+  // Server editor modal
+  const [editorVisible, setEditorVisible] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [editName, setEditName] = useState('');
+  const [editRegion, setEditRegion] = useState('Personal VPS');
+  const [editConfig, setEditConfig] = useState('');
+
+  // Auto-update modal
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [updating, setUpdating] = useState(false);
+  const [updatePct, setUpdatePct] = useState(0);
+
+  const shouldBeConnectedRef = useRef(false);
+  const connectedAtRef = useRef(null);
+  const lastRxRef = useRef(0);
+  const lastTxRef = useRef(0);
+  const reconnectingRef = useRef(false);
+
+  const activeProfile =
+    profiles.find((p) => p.id === selectedId) || profiles[0] || null;
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(PROFILES_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          setProfiles(parsed.profiles || []);
+          setSelectedId(parsed.selectedId || parsed.profiles?.[0]?.id || null);
+        }
+        const ar = await AsyncStorage.getItem(AUTO_RECONNECT_KEY);
+        if (ar !== null) setAutoReconnect(ar !== 'false');
+        if (VpnModule) {
+          const st = await VpnModule.status();
+          if (st === 'UP') {
+            setConnected(true);
+            shouldBeConnectedRef.current = true;
+            connectedAtRef.current = Date.now();
+          }
+        }
+      } catch {
+        // ignore storage init error
+      }
+      checkForUpdates();
+    })();
+
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') checkForUpdates();
+    });
+    const progSub = DeviceEventEmitter.addListener('updateProgress', (ev) => {
+      if (typeof ev?.percent === 'number') setUpdatePct(ev.percent);
+    });
+
+    return () => {
+      appSub.remove();
+      progSub.remove();
+    };
+  }, []);
+
+  // Poll stats & handle auto-reconnect
+  useEffect(() => {
+    if (!connected && !shouldBeConnectedRef.current) return;
+    const timer = setInterval(async () => {
+      if (!VpnModule) return;
+      try {
+        const st = await VpnModule.status();
+        if (st !== 'UP') {
+          if (connected) {
+            setConnected(false);
+            setRxSpeed(0);
+            setTxSpeed(0);
+          }
+          if (autoReconnect && shouldBeConnectedRef.current && !reconnectingRef.current && activeProfile) {
+            reconnectingRef.current = true;
+            setBusy(true);
+            setSubstatus('Connection lost — reconnecting...');
+            try {
+              await VpnModule.connect(activeProfile.config);
+              const after = await VpnModule.status();
+              if (after === 'UP') {
+                setConnected(true);
+                connectedAtRef.current = Date.now();
+                setSubstatus('Your traffic is encrypted via WireGuard');
+              }
+            } catch {
+              // retry on next tick
+            } finally {
+              setBusy(false);
+              reconnectingRef.current = false;
+            }
+          }
+          return;
+        }
+
+        const s = await VpnModule.stats();
+        const rx = s?.rx || 0;
+        const tx = s?.tx || 0;
+        const dRx = Math.max(0, rx - lastRxRef.current);
+        const dTx = Math.max(0, tx - lastTxRef.current);
+        setRxSpeed(lastRxRef.current === 0 && rx > 0 ? 0 : dRx);
+        setTxSpeed(lastTxRef.current === 0 && tx > 0 ? 0 : dTx);
+        lastRxRef.current = rx;
+        lastTxRef.current = tx;
+        setTotalRx(rx);
+        setTotalTx(tx);
+        if (connectedAtRef.current) {
+          setElapsedMs(Date.now() - connectedAtRef.current);
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [connected, autoReconnect, activeProfile]);
+
+  async function persistProfiles(nextProfiles, nextSelectedId) {
+    setProfiles(nextProfiles);
+    setSelectedId(nextSelectedId);
+    await AsyncStorage.setItem(
+      PROFILES_KEY,
+      JSON.stringify({ profiles: nextProfiles, selectedId: nextSelectedId })
+    );
+  }
+
+  async function checkForUpdates() {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const rel = await res.json();
+      const tag = rel?.tag_name;
+      if (!tag || !isNewerVersion(tag, APP_VERSION)) return;
+      const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
+      if (apk?.browser_download_url) {
+        setUpdateInfo({ tag, url: apk.browser_download_url });
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo || !VpnModule?.installUpdate) return;
+    setUpdating(true);
+    setUpdatePct(0);
+    try {
+      await VpnModule.installUpdate(updateInfo.url);
+    } catch (err) {
+      Alert.alert('Update', err?.message || String(err));
+    } finally {
+      setUpdating(false);
+    }
+  }
+
+  async function toggleVpn() {
+    if (!VpnModule) {
+      Alert.alert('Error', 'Native VPN module is not available in Expo Go. Build APK first.');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (connected) {
+        shouldBeConnectedRef.current = false;
+        await VpnModule.disconnect();
+        setConnected(false);
+        connectedAtRef.current = null;
+        lastRxRef.current = 0;
+        lastTxRef.current = 0;
+        setElapsedMs(0);
+        setRxSpeed(0);
+        setTxSpeed(0);
+        setTotalRx(0);
+        setTotalTx(0);
+        setSubstatus('Tap the button to secure your connection');
+      } else {
+        shouldBeConnectedRef.current = true;
+        let target = activeProfile;
+        if (!target) {
+          setSubstatus('Setting up free Cloudflare WARP...');
+          target = await VpnModule.registerWarp();
+          await persistProfiles([target], target.id);
+        }
+        await VpnModule.connect(target.config);
+        const st = await VpnModule.status();
+        const isUp = st === 'UP';
+        setConnected(isUp);
+        if (isUp) {
+          connectedAtRef.current = Date.now();
+          setSubstatus('Your traffic is encrypted via WireGuard');
+        } else {
+          shouldBeConnectedRef.current = false;
+        }
+      }
+    } catch (err) {
+      shouldBeConnectedRef.current = false;
+      Alert.alert('VPN Error', err?.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openEditor(existing = null) {
+    setEditId(existing ? existing.id : null);
+    setEditName(existing ? existing.name : '');
+    setEditRegion(existing ? existing.region : 'Personal VPS');
+    setEditConfig(existing ? existing.config : '');
+    setEditorVisible(true);
+  }
+
+  async function saveServer() {
+    const cfg = editConfig.trim();
+    if (!editName.trim()) {
+      Alert.alert('Required', 'Please enter a server name.');
+      return;
+    }
+    if (!cfg.includes('[Interface]') || !cfg.includes('[Peer]')) {
+      Alert.alert('Invalid Config', 'WireGuard config must contain [Interface] and [Peer].');
+      return;
+    }
+    const id = editId || String(Date.now());
+    const item = {
+      id,
+      name: editName.trim(),
+      region: editRegion.trim() || 'Personal VPS',
+      config: cfg,
+    };
+    const next = editId
+      ? profiles.map((p) => (p.id === id ? item : p))
+      : [...profiles, item];
+    await persistProfiles(next, selectedId || id);
+    setEditorVisible(false);
+  }
+
+  async function deleteServer(item) {
+    if (connected && activeProfile?.id === item.id) {
+      Alert.alert('Active Server', 'Disconnect before deleting the active server.');
+      return;
+    }
+    const next = profiles.filter((p) => p.id !== item.id);
+    const nextSel = selectedId === item.id ? (next[0]?.id || null) : selectedId;
+    await persistProfiles(next, nextSel);
+  }
+
+  const statusColor = busy
+    ? COLORS.amber
+    : connected
+      ? COLORS.accent
+      : COLORS.muted;
+  const statusLabel = busy
+    ? connected ? 'DISCONNECTING' : 'CONNECTING'
+    : connected ? 'PROTECTED' : 'DISCONNECTED';
+
+  return (
+    <SafeAreaView style={styles.safe}>
+      <StatusBar style="light" />
+      <View style={styles.header}>
+        <View style={styles.brand}>
+          <Image source={require('./assets/icon.png')} style={styles.logo} />
+          <Text style={styles.brandText}>MyVPN</Text>
+        </View>
+        <View style={[styles.pill, { borderColor: statusColor }]}>
+          <View style={[styles.dot, { backgroundColor: statusColor }]} />
+          <Text style={[styles.pillText, { color: statusColor }]}>{statusLabel}</Text>
+        </View>
+      </View>
+
+      {tab === 'connect' ? (
+        <ScrollView contentContainerStyle={styles.content}>
+          <View style={styles.powerWrap}>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              disabled={busy}
+              onPress={toggleVpn}
+              style={[
+                styles.powerRing,
+                connected && styles.powerRingConnected,
+                busy && styles.powerRingBusy,
+              ]}
+            >
+              <View style={[styles.powerBtn, connected && styles.powerBtnConnected]}>
+                {busy ? (
+                  <ActivityIndicator size="large" color="#fff" />
+                ) : (
+                  <>
+                    <Text style={[styles.powerGlyph, connected && { color: '#06201C' }]}>⏻</Text>
+                    <Text style={[styles.powerLabel, connected && { color: '#06201C' }]}>
+                      {connected ? 'TAP TO STOP' : 'CONNECT'}
+                    </Text>
+                  </>
+                )}
+              </View>
+            </TouchableOpacity>
+
+            <Text style={[styles.timer, connected && { color: COLORS.text }]}>
+              {connected ? formatDuration(elapsedMs) : '00:00:00'}
+            </Text>
+            <Text style={styles.substatus}>{substatus}</Text>
+          </View>
+
+          <View style={styles.statsRow}>
+            <View style={[styles.card, styles.statCard]}>
+              <Text style={styles.statTitle}>↓ DOWNLOAD</Text>
+              <Text style={styles.statValue}>{formatSpeed(rxSpeed)}</Text>
+              <Text style={styles.statTotal}>Total: {formatBytes(totalRx)}</Text>
+            </View>
+            <View style={[styles.card, styles.statCard]}>
+              <Text style={styles.statTitle}>↑ UPLOAD</Text>
+              <Text style={styles.statValue}>{formatSpeed(txSpeed)}</Text>
+              <Text style={styles.statTotal}>Total: {formatBytes(totalTx)}</Text>
+            </View>
+          </View>
+
+          <TouchableOpacity
+            style={styles.card}
+            onPress={() => setTab('servers')}
+            activeOpacity={0.8}
+          >
+            {activeProfile ? (
+              <View>
+                <View style={styles.rowBetween}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.serverName}>{activeProfile.name}</Text>
+                    <Text style={styles.serverMeta}>
+                      {activeProfile.region} • {parseWgField(activeProfile.config, 'Endpoint') || 'WireGuard'}
+                    </Text>
+                  </View>
+                  <Text style={styles.switchText}>Switch ›</Text>
+                </View>
+                <View style={styles.divider} />
+                <View style={styles.rowBetween}>
+                  <Text style={styles.chipText}>
+                    Tunnel: {parseWgField(activeProfile.config, 'Address') || 'Auto'}
+                  </Text>
+                  <Text style={styles.chipText}>
+                    DNS: {parseWgField(activeProfile.config, 'DNS') || 'Default'}
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.rowBetween}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.serverName}>Auto-Setup Ready (Free WARP)</Text>
+                  <Text style={styles.serverMeta}>Tap Connect, or tap here to add a custom server</Text>
+                </View>
+                <Text style={styles.switchText}>Servers ›</Text>
+              </View>
+            )}
+          </TouchableOpacity>
+
+          <View style={[styles.card, styles.rowBetween, { marginTop: 12 }]}>
+            <View style={{ flex: 1, paddingRight: 10 }}>
+              <Text style={styles.serverName}>Auto-Reconnect</Text>
+              <Text style={styles.serverMeta}>Automatically reconnect if connection drops</Text>
+            </View>
+            <Switch
+              value={autoReconnect}
+              onValueChange={async (v) => {
+                setAutoReconnect(v);
+                await AsyncStorage.setItem(AUTO_RECONNECT_KEY, String(v));
+              }}
+              trackColor={{ false: '#273248', true: COLORS.accent }}
+              thumbColor="#fff"
+            />
+          </View>
+        </ScrollView>
+      ) : (
+        <View style={styles.content}>
+          <View style={[styles.rowBetween, { marginBottom: 14 }]}>
+            <Text style={styles.pageTitle}>Servers</Text>
+            <TouchableOpacity style={styles.btnPrimary} onPress={() => openEditor()}>
+              <Text style={styles.btnPrimaryText}>+ Add</Text>
+            </TouchableOpacity>
+          </View>
+          <FlatList
+            data={profiles}
+            keyExtractor={(item) => item.id}
+            ListEmptyComponent={
+              <View style={{ alignItems: 'center', marginTop: 48 }}>
+                <Text style={styles.serverName}>No Servers Added</Text>
+                <Text style={[styles.serverMeta, { textAlign: 'center', marginTop: 6 }]}>
+                  Tap + Add to paste your WireGuard config, or tap Connect on the main tab for free WARP.
+                </Text>
+              </View>
+            }
+            renderItem={({ item }) => {
+              const isSelected = activeProfile?.id === item.id;
+              return (
+                <TouchableOpacity
+                  style={[styles.card, { marginBottom: 10 }, isSelected && { borderColor: COLORS.accent }]}
+                  onPress={async () => {
+                    if (connected && !isSelected) {
+                      Alert.alert('Connected', 'Disconnect first before switching servers.');
+                      return;
+                    }
+                    await persistProfiles(profiles, item.id);
+                    setTab('connect');
+                  }}
+                >
+                  <View style={styles.rowBetween}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.serverName}>{item.name}</Text>
+                      <Text style={styles.serverMeta}>
+                        {item.region} • {parseWgField(item.config, 'Endpoint') || 'WireGuard'}
+                      </Text>
+                    </View>
+                    {!(isSelected && connected) && (
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity onPress={() => openEditor(item)}>
+                          <Text style={{ color: COLORS.accent, fontWeight: '600' }}>Edit</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity onPress={() => deleteServer(item)}>
+                          <Text style={{ color: COLORS.red, fontWeight: '600' }}>Delete</Text>
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                  </View>
+                </TouchableOpacity>
+              );
+            }}
+          />
+        </View>
+      )}
+
+      {/* Bottom Nav */}
+      <View style={styles.bottomNav}>
+        <TouchableOpacity style={styles.navItem} onPress={() => setTab('connect')}>
+          <Text style={[styles.navText, tab === 'connect' && { color: COLORS.accent }]}>
+            🛡 Connect
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.navItem} onPress={() => setTab('servers')}>
+          <Text style={[styles.navText, tab === 'servers' && { color: COLORS.accent }]}>
+            🖥 Servers
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Server Editor Modal */}
+      <Modal visible={editorVisible} transparent animationType="slide">
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modal}>
+            <Text style={styles.pageTitle}>{editId ? 'Edit Server' : 'Add Server'}</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Server Name (e.g. My VPS)"
+              placeholderTextColor={COLORS.muted}
+              value={editName}
+              onChangeText={setEditName}
+            />
+            <TextInput
+              style={styles.input}
+              placeholder="Region / Tag (e.g. SG)"
+              placeholderTextColor={COLORS.muted}
+              value={editRegion}
+              onChangeText={setEditRegion}
+            />
+            <TextInput
+              style={[styles.input, { height: 140, textAlignVertical: 'top', fontFamily: 'monospace' }]}
+              placeholder="Paste WireGuard [Interface] ... [Peer] ... config"
+              placeholderTextColor={COLORS.muted}
+              multiline
+              value={editConfig}
+              onChangeText={setEditConfig}
+            />
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
+              <TouchableOpacity
+                style={[styles.btnSecondary, { flex: 1 }]}
+                onPress={() => setEditorVisible(false)}
+              >
+                <Text style={{ color: COLORS.muted, fontWeight: '600', textAlign: 'center' }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.btnPrimary, { flex: 2 }]} onPress={saveServer}>
+                <Text style={[styles.btnPrimaryText, { textAlign: 'center' }]}>Save Server</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Auto-Update Modal */}
+      <Modal visible={!!updateInfo} transparent animationType="fade">
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modal, { alignItems: 'center' }]}>
+            <Text style={[styles.pageTitle, { marginBottom: 6 }]}>
+              Update Available ({updateInfo?.tag})
+            </Text>
+            <Text style={[styles.serverMeta, { textAlign: 'center', marginBottom: 18 }]}>
+              You are on v{APP_VERSION}. Tap Update Now to download and install.
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 10, width: '100%' }}>
+              <TouchableOpacity
+                disabled={updating}
+                style={[styles.btnSecondary, { flex: 1 }]}
+                onPress={() => setUpdateInfo(null)}
+              >
+                <Text style={{ color: COLORS.muted, fontWeight: '600', textAlign: 'center' }}>Later</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                disabled={updating}
+                style={[styles.btnPrimary, { flex: 2 }]}
+                onPress={handleInstallUpdate}
+              >
+                <Text style={[styles.btnPrimaryText, { textAlign: 'center' }]}>
+                  {updating ? `Downloading... ${updatePct}%` : 'Update Now'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+    paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight || 28 : 0,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+  },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  logo: { width: 28, height: 28, borderRadius: 6 },
+  brandText: { color: COLORS.text, fontSize: 17, fontWeight: '700' },
+  pill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    backgroundColor: 'rgba(19,26,42,0.8)',
+  },
+  dot: { width: 7, height: 7, borderRadius: 4 },
+  pillText: { fontSize: 10, fontWeight: '700', letterSpacing: 0.7 },
+  content: { flexGrow: 1, paddingHorizontal: 18, paddingBottom: 20 },
+  powerWrap: { alignItems: 'center', paddingVertical: 20 },
+  powerRing: {
+    width: 190,
+    height: 190,
+    borderRadius: 95,
+    backgroundColor: 'rgba(148,163,184,0.06)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  powerRingConnected: { backgroundColor: 'rgba(0,210,180,0.16)' },
+  powerRingBusy: { backgroundColor: 'rgba(251,191,36,0.14)' },
+  powerBtn: {
+    width: 146,
+    height: 146,
+    borderRadius: 73,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: '#334155',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  powerBtnConnected: {
+    backgroundColor: COLORS.accent,
+    borderColor: '#5EEAD4',
+  },
+  powerGlyph: { fontSize: 42, color: COLORS.text },
+  powerLabel: { fontSize: 11, fontWeight: '800', color: COLORS.muted, marginTop: 4, letterSpacing: 1 },
+  timer: { fontSize: 28, fontWeight: '700', color: COLORS.muted, marginTop: 16, fontFamily: 'monospace' },
+  substatus: { fontSize: 12, color: COLORS.muted, marginTop: 4 },
+  statsRow: { flexDirection: 'row', gap: 12, marginBottom: 12 },
+  statCard: { flex: 1 },
+  statTitle: { fontSize: 11, fontWeight: '700', color: COLORS.muted },
+  statValue: { fontSize: 17, fontWeight: '700', color: COLORS.text, marginTop: 8, fontFamily: 'monospace' },
+  statTotal: { fontSize: 12, color: COLORS.muted, marginTop: 4 },
+  card: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 16,
+    padding: 15,
+  },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  serverName: { color: COLORS.text, fontSize: 15, fontWeight: '600' },
+  serverMeta: { color: COLORS.muted, fontSize: 12, marginTop: 2 },
+  switchText: { color: COLORS.accent, fontSize: 12, fontWeight: '600' },
+  divider: { height: 1, backgroundColor: COLORS.border, marginVertical: 10 },
+  chipText: { color: COLORS.muted, fontSize: 12, fontFamily: 'monospace' },
+  pageTitle: { color: COLORS.text, fontSize: 19, fontWeight: '700' },
+  btnPrimary: { backgroundColor: COLORS.accent, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10 },
+  btnPrimaryText: { color: '#06201C', fontWeight: '700', fontSize: 13 },
+  btnSecondary: {
+    backgroundColor: COLORS.surfaceAlt,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  bottomNav: {
+    flexDirection: 'row',
+    height: 60,
+    backgroundColor: COLORS.surface,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  navItem: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  navText: { color: COLORS.muted, fontSize: 13, fontWeight: '600' },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(5,8,15,0.8)',
+    justifyContent: 'center',
+    padding: 18,
+  },
+  modal: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 18,
+    padding: 18,
+  },
+  input: {
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 10,
+    color: COLORS.text,
+    padding: 10,
+    marginTop: 10,
+    fontSize: 13,
+  },
+});

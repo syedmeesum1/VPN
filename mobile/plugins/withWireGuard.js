@@ -1,0 +1,114 @@
+const {
+  withAppBuildGradle,
+  withProjectBuildGradle,
+  withMainApplication,
+  withAndroidManifest,
+  withDangerousMod,
+} = require('@expo/config-plugins');
+const fs = require('fs');
+const path = require('path');
+
+module.exports = function withWireGuard(config) {
+  // 1. Ensure minSdkVersion >= 24 in root build.gradle
+  config = withProjectBuildGradle(config, (cfg) => {
+    cfg.modResults.contents = cfg.modResults.contents.replace(
+      /minSdkVersion\s*=\s*Integer\.parseInt\(findProperty\('android\.minSdkVersion'\)\s*\?:\s*'\d+'\)/,
+      "minSdkVersion = 24"
+    );
+    cfg.modResults.contents = cfg.modResults.contents.replace(
+      /minSdkVersion\s*=\s*\d+/,
+      "minSdkVersion = 24"
+    );
+    return cfg;
+  });
+
+  // 2. Add WireGuard dependency to app/build.gradle
+  config = withAppBuildGradle(config, (cfg) => {
+    const dep = 'implementation("com.wireguard.android:tunnel:1.0.20230706")';
+    if (!cfg.modResults.contents.includes('com.wireguard.android:tunnel')) {
+      cfg.modResults.contents = cfg.modResults.contents.replace(
+        /dependencies\s*\{/,
+        `dependencies {\n    ${dep}`
+      );
+    }
+    return cfg;
+  });
+
+  // 3. Register VpnPackage in MainApplication.kt
+  config = withMainApplication(config, (cfg) => {
+    let contents = cfg.modResults.contents;
+    if (!contents.includes('VpnPackage()')) {
+      contents = contents.replace(
+        /PackageList\(this\)\.packages\.apply\s*\{/,
+        'PackageList(this).packages.apply {\n              add(VpnPackage())'
+      );
+      cfg.modResults.contents = contents;
+    }
+    return cfg;
+  });
+
+  // 4. Add FileProvider to AndroidManifest.xml for in-app APK updates
+  config = withAndroidManifest(config, (cfg) => {
+    const app = cfg.modResults.manifest.application?.[0];
+    if (app) {
+      app.provider = app.provider || [];
+      const hasFp = app.provider.some(
+        (p) => p.$?.['android:authorities'] === '${applicationId}.fileprovider'
+      );
+      if (!hasFp) {
+        app.provider.push({
+          $: {
+            'android:name': 'androidx.core.content.FileProvider',
+            'android:authorities': '${applicationId}.fileprovider',
+            'android:exported': 'false',
+            'android:grantUriPermissions': 'true',
+          },
+          'meta-data': [
+            {
+              $: {
+                'android:name': 'android.support.FILE_PROVIDER_PATHS',
+                'android:resource': '@xml/file_paths',
+              },
+            },
+          ],
+        });
+      }
+    }
+    return cfg;
+  });
+
+  // 5. Copy VpnModule.java, VpnPackage.java, and write res/xml/file_paths.xml
+  config = withDangerousMod(config, [
+    'android',
+    async (cfg) => {
+      const root = cfg.modRequest.projectRoot;
+      const javaDir = path.join(
+        cfg.modRequest.platformProjectRoot,
+        'app/src/main/java/com/example/myvpn'
+      );
+      fs.mkdirSync(javaDir, { recursive: true });
+      fs.copyFileSync(
+        path.join(root, 'android-native/VpnModule.java'),
+        path.join(javaDir, 'VpnModule.java')
+      );
+      fs.copyFileSync(
+        path.join(root, 'android-native/VpnPackage.java'),
+        path.join(javaDir, 'VpnPackage.java')
+      );
+
+      const xmlDir = path.join(
+        cfg.modRequest.platformProjectRoot,
+        'app/src/main/res/xml'
+      );
+      fs.mkdirSync(xmlDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(xmlDir, 'file_paths.xml'),
+        `<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="apk_cache" path="." />\n</paths>\n`,
+        'utf8'
+      );
+      return cfg;
+    },
+  ]);
+
+  return config;
+};

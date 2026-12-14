@@ -1,0 +1,306 @@
+package com.example.myvpn;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import com.facebook.react.bridge.ActivityEventListener;
+import com.facebook.react.bridge.Arguments;
+import com.facebook.react.bridge.BaseActivityEventListener;
+import com.facebook.react.bridge.Promise;
+import com.facebook.react.bridge.ReactApplicationContext;
+import com.facebook.react.bridge.ReactContextBaseJavaModule;
+import com.facebook.react.bridge.ReactMethod;
+import com.facebook.react.bridge.WritableMap;
+import com.facebook.react.modules.core.DeviceEventManagerModule;
+import com.wireguard.android.backend.GoBackend;
+import com.wireguard.android.backend.Statistics;
+import com.wireguard.android.backend.Tunnel;
+import com.wireguard.config.Config;
+import com.wireguard.crypto.KeyPair;
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
+
+public class VpnModule extends ReactContextBaseJavaModule {
+    private static final int REQ_VPN = 1001;
+    private GoBackend backend;
+    private String pendingConfig;
+    private Promise pendingPromise;
+
+    private final Tunnel tunnel = new Tunnel() {
+        @Override
+        public String getName() {
+            return "myvpn";
+        }
+
+        @Override
+        public void onStateChange(State newState) {}
+    };
+
+    private final ActivityEventListener activityListener = new BaseActivityEventListener() {
+        @Override
+        public void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
+            if (requestCode != REQ_VPN || pendingPromise == null) return;
+            Promise p = pendingPromise;
+            String cfg = pendingConfig;
+            pendingPromise = null;
+            pendingConfig = null;
+            if (resultCode == Activity.RESULT_OK && cfg != null) {
+                startTunnel(cfg, p);
+            } else {
+                p.reject("DENIED", "VPN permission denied");
+            }
+        }
+    };
+
+    public VpnModule(ReactApplicationContext reactContext) {
+        super(reactContext);
+        reactContext.addActivityEventListener(activityListener);
+    }
+
+    @Override
+    public String getName() {
+        return "VpnModule";
+    }
+
+    private synchronized GoBackend getBackend() {
+        if (backend == null) {
+            backend = new GoBackend(getReactApplicationContext().getApplicationContext());
+        }
+        return backend;
+    }
+
+    @ReactMethod
+    public void connect(String cfg, Promise promise) {
+        if (cfg == null || cfg.trim().isEmpty()) {
+            promise.reject("ARG", "No WireGuard config provided");
+            return;
+        }
+        Activity activity = getCurrentActivity();
+        if (activity == null) {
+            promise.reject("NO_ACTIVITY", "App activity not ready");
+            return;
+        }
+        Intent prepare = VpnService.prepare(activity);
+        if (prepare != null) {
+            pendingConfig = cfg;
+            pendingPromise = promise;
+            activity.startActivityForResult(prepare, REQ_VPN);
+        } else {
+            startTunnel(cfg, promise);
+        }
+    }
+
+    @ReactMethod
+    public void disconnect(Promise promise) {
+        new Thread(() -> {
+            try {
+                getBackend().setState(tunnel, Tunnel.State.DOWN, null);
+                promise.resolve(true);
+            } catch (Exception e) {
+                promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
+    }
+
+    @ReactMethod
+    public void status(Promise promise) {
+        try {
+            promise.resolve(getBackend().getState(tunnel).name());
+        } catch (Exception e) {
+            promise.resolve("DOWN");
+        }
+    }
+
+    @ReactMethod
+    public void stats(Promise promise) {
+        WritableMap map = Arguments.createMap();
+        try {
+            Statistics s = getBackend().getStatistics(tunnel);
+            map.putDouble("rx", (double) s.totalRx());
+            map.putDouble("tx", (double) s.totalTx());
+        } catch (Exception e) {
+            map.putDouble("rx", 0);
+            map.putDouble("tx", 0);
+        }
+        promise.resolve(map);
+    }
+
+    @ReactMethod
+    public void registerWarp(Promise promise) {
+        new Thread(() -> {
+            try {
+                KeyPair kp = new KeyPair();
+                String pub = kp.getPublicKey().toBase64();
+                String priv = kp.getPrivateKey().toBase64();
+
+                URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(10000);
+                conn.setDoOutput(true);
+
+                JSONObject body = new JSONObject();
+                body.put("key", pub);
+                body.put("install_id", "");
+                body.put("fcm_token", "");
+                body.put("tos", "2026-01-01T00:00:00.000Z");
+                body.put("model", "Android");
+                body.put("serial_number", "");
+                body.put("locale", "en_US");
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    promise.reject("WARP", "Cloudflare WARP registration failed (HTTP " + code + ")");
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+
+                JSONObject json = new JSONObject(sb.toString());
+                JSONObject cfgObj = json.getJSONObject("config");
+                String v4 = cfgObj.getJSONObject("interface").getJSONObject("addresses").optString("v4", "172.16.0.2");
+                JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
+                String peerPub = peer.getString("public_key");
+                String rawV4 = peer.getJSONObject("endpoint").optString("v4", "162.159.192.8:0");
+                String warpIp = rawV4.contains(":") ? rawV4.split(":")[0] : "162.159.192.8";
+
+                String wgConf = "[Interface]\n"
+                    + "PrivateKey = " + priv + "\n"
+                    + "Address = " + v4 + "/32\n"
+                    + "DNS = 1.1.1.1, 1.0.0.1\n"
+                    + "MTU = 1280\n\n"
+                    + "[Peer]\n"
+                    + "PublicKey = " + peerPub + "\n"
+                    + "AllowedIPs = 0.0.0.0/0\n"
+                    + "Endpoint = " + warpIp + ":2408\n"
+                    + "PersistentKeepalive = 25";
+
+                WritableMap res = Arguments.createMap();
+                res.putString("id", "warp-" + System.currentTimeMillis());
+                res.putString("name", "Cloudflare WARP");
+                res.putString("region", "Free • Auto");
+                res.putString("config", wgConf);
+                promise.resolve(res);
+            } catch (Exception e) {
+                promise.reject("WARP", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
+    }
+
+    @ReactMethod
+    public void installUpdate(String apkUrl, Promise promise) {
+        if (apkUrl == null || apkUrl.trim().isEmpty()) {
+            promise.reject("ARG", "No APK URL provided");
+            return;
+        }
+        ReactApplicationContext ctx = getReactApplicationContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            Intent permIntent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + ctx.getPackageName())
+            );
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(permIntent);
+            promise.reject("PERM", "Allow 'Install unknown apps' for MyVPN, then tap Update Now again.");
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                String currentUrl = apkUrl;
+                HttpURLConnection conn = null;
+                for (int i = 0; i < 6; i++) {
+                    URL u = new URL(currentUrl);
+                    conn = (HttpURLConnection) u.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    int st = conn.getResponseCode();
+                    if (st == HttpURLConnection.HTTP_MOVED_TEMP || st == HttpURLConnection.HTTP_MOVED_PERM
+                            || st == HttpURLConnection.HTTP_SEE_OTHER || st == 307 || st == 308) {
+                        String next = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (next == null) break;
+                        currentUrl = next;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null || conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+                    int code = conn != null ? conn.getResponseCode() : -1;
+                    promise.reject("HTTP", "Download failed (HTTP " + code + ")");
+                    return;
+                }
+
+                int total = conn.getContentLength();
+                File apkFile = new File(ctx.getCacheDir(), "MyVPN-update.apk");
+                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(apkFile)) {
+                    byte[] buf = new byte[65536];
+                    long downloaded = 0;
+                    int lastPct = -1;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (total > 0) {
+                            int pct = (int) ((downloaded * 100L) / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                WritableMap ev = Arguments.createMap();
+                                ev.putInt("percent", pct);
+                                ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                                   .emit("updateProgress", ev);
+                            }
+                        }
+                    }
+                }
+
+                Uri contentUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", apkFile);
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(installIntent);
+                promise.resolve(true);
+            } catch (Exception e) {
+                promise.reject("UPDATE", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
+    }
+
+    private void startTunnel(String cfg, Promise promise) {
+        new Thread(() -> {
+            try {
+                Config config = Config.parse(new ByteArrayInputStream(cfg.getBytes(StandardCharsets.UTF_8)));
+                getBackend().setState(tunnel, Tunnel.State.UP, config);
+                promise.resolve(true);
+            } catch (Exception e) {
+                promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
+    }
+}

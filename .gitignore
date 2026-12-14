@@ -1,6 +1,9 @@
 node_modules/
 app/node_modules/
 app/android/
+mobile/node_modules/
+mobile/android/
+mobile/.expo/
 *.conf
 *.ovpn
 auth.txt
