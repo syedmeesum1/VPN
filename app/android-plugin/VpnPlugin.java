@@ -14,8 +14,15 @@ import com.wireguard.android.backend.GoBackend;
 import com.wireguard.android.backend.Statistics;
 import com.wireguard.android.backend.Tunnel;
 import com.wireguard.config.Config;
+import com.wireguard.crypto.KeyPair;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "VpnPlugin")
 public class VpnPlugin extends Plugin {
@@ -89,6 +96,79 @@ public class VpnPlugin extends Plugin {
         } catch (Exception e) {
             call.resolve(new JSObject().put("rx", 0L).put("tx", 0L));
         }
+    }
+
+    @PluginMethod
+    public void registerWarp(PluginCall call) {
+        new Thread(() -> {
+            try {
+                KeyPair kp = new KeyPair();
+                String pub = kp.getPublicKey().toBase64();
+                String priv = kp.getPrivateKey().toBase64();
+
+                URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(10000);
+                conn.setDoOutput(true);
+
+                JSONObject body = new JSONObject();
+                body.put("key", pub);
+                body.put("install_id", "");
+                body.put("fcm_token", "");
+                body.put("tos", "2026-01-01T00:00:00.000Z");
+                body.put("model", "Android");
+                body.put("serial_number", "");
+                body.put("locale", "en_US");
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    call.reject("Cloudflare WARP registration failed (HTTP " + code + ")");
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+
+                JSONObject json = new JSONObject(sb.toString());
+                JSONObject cfgObj = json.getJSONObject("config");
+                String v4 = cfgObj.getJSONObject("interface").getJSONObject("addresses").optString("v4", "172.16.0.2");
+                JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
+                String peerPub = peer.getString("public_key");
+                String rawV4 = peer.getJSONObject("endpoint").optString("v4", "162.159.192.8:0");
+                String warpIp = rawV4.contains(":") ? rawV4.split(":")[0] : "162.159.192.8";
+
+                String wgConf = "[Interface]\n"
+                    + "PrivateKey = " + priv + "\n"
+                    + "Address = " + v4 + "/32\n"
+                    + "DNS = 1.1.1.1, 1.0.0.1\n"
+                    + "MTU = 1280\n\n"
+                    + "[Peer]\n"
+                    + "PublicKey = " + peerPub + "\n"
+                    + "AllowedIPs = 0.0.0.0/0\n"
+                    + "Endpoint = " + warpIp + ":2408\n"
+                    + "PersistentKeepalive = 25";
+
+                JSObject res = new JSObject();
+                res.put("id", "warp-" + System.currentTimeMillis());
+                res.put("name", "Cloudflare WARP");
+                res.put("region", "Free • Auto");
+                res.put("config", wgConf);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }).start();
     }
 
     private void startTunnel(String cfg, PluginCall call) {

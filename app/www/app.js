@@ -1,5 +1,9 @@
 // Platform bridge: uses Electron IPC (window.vpnApi) on Windows,
 // or Capacitor VpnPlugin + localStorage on Android.
+if (!window.vpnApi) {
+  document.body.classList.add('mobile');
+}
+
 const bridge = (() => {
   if (window.vpnApi) return window.vpnApi;
 
@@ -18,9 +22,15 @@ const bridge = (() => {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
       return true;
     },
-    async connect(config) {
+    async registerWarp() {
       const p = getCapPlugin();
       if (!p) throw new Error('VPN native bridge unavailable');
+      return p.registerWarp();
+    },
+    async connect(payload) {
+      const p = getCapPlugin();
+      if (!p) throw new Error('VPN native bridge unavailable');
+      const config = typeof payload === 'string' ? payload : payload?.config;
       return p.connect({ config });
     },
     async disconnect() {
@@ -396,8 +406,20 @@ async function toggleVpn() {
     } else {
       let p = activeProfile();
       if (!p) {
-        substatusEl.textContent = 'Fetching free OpenVPN servers...';
-        p = await loadFreeVpnGate();
+        if (bridge.fetchVpnGate) {
+          substatusEl.textContent = 'Fetching free OpenVPN servers...';
+          p = await loadFreeVpnGate();
+        } else if (bridge.registerWarp) {
+          substatusEl.textContent = 'Setting up free Cloudflare WARP...';
+          p = await bridge.registerWarp();
+          state.profiles.push(p);
+          state.selectedId = p.id;
+          await persist();
+          renderServers();
+          renderDashboard();
+        } else {
+          throw new Error('Add a WireGuard server first.');
+        }
       }
       await bridge.connect({
         config: p.config,

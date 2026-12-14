@@ -35,13 +35,22 @@ html, body {
 
 /* Titlebar */
 .titlebar {
-  height: 52px;
+  min-height: 52px;
   padding: 12px 140px 8px 16px; /* room for Windows min/max/close overlay */
   display: flex;
   align-items: center;
   justify-content: space-between;
   -webkit-app-region: drag;
   flex-shrink: 0;
+}
+
+body.mobile .titlebar {
+  padding: calc(14px + env(safe-area-inset-top, 28px)) 16px 10px 16px;
+}
+
+body.mobile .bottom-nav {
+  height: calc(62px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .brand {
