@@ -1,0 +1,81 @@
+name: Build Android APK & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Capacitor & generate Android project
+        working-directory: app
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+
+      - name: Configure WireGuard plugin & minSdk
+        working-directory: app
+        run: |
+          mkdir -p android/app/src/main/java/com/example/myvpn
+          cp android-plugin/VpnPlugin.kt android/app/src/main/java/com/example/myvpn/VpnPlugin.kt
+
+          # Set minSdk to 24
+          sed -i 's/minSdkVersion .*/minSdkVersion 24/' android/variables.gradle || true
+          sed -i 's/minSdk .*/minSdk 24/' android/app/build.gradle || true
+
+          # Add WireGuard tunnel dependency + Kotlin support if missing
+          cat >> android/app/build.gradle << 'EOF'
+
+          dependencies {
+              implementation "com.wireguard.android:tunnel:1.0.20230706"
+          }
+          EOF
+
+          # Register VpnPlugin in MainActivity.java
+          MAIN_ACT="android/app/src/main/java/com/example/myvpn/MainActivity.java"
+          if [ -f "$MAIN_ACT" ]; then
+            sed -i 's/import com.getcapacitor.BridgeActivity;/import android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;/' "$MAIN_ACT"
+            sed -i 's/public class MainActivity extends BridgeActivity {}/public class MainActivity extends BridgeActivity {\n  @Override\n  public void onCreate(Bundle savedInstanceState) {\n    registerPlugin(VpnPlugin.class);\n    super.onCreate(savedInstanceState);\n  }\n}/' "$MAIN_ACT"
+          fi
+
+      - name: Sync Capacitor & build Debug APK
+        working-directory: app
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../MyVPN.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyVPN-android-apk
+          path: app/MyVPN.apk
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/MyVPN.apk
+          generate_release_notes: true

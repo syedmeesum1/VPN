@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>MyVPN</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Draggable Titlebar (safe for Windows titleBarOverlay) -->
+    <div class="titlebar">
+      <div class="brand">
+        <img src="logo.png" class="brand-logo" alt="SMAH Logo" />
+        <span>MyVPN</span>
+      </div>
+      <div id="status-pill" class="status-pill disconnected">
+        <span class="dot"></span>
+        <span id="status-text">DISCONNECTED</span>
+      </div>
+    </div>
+
+    <!-- Auto-Update Banner -->
+    <div id="update-banner" class="update-banner hidden">
+      <span id="update-text">Update available</span>
+      <button id="update-btn" class="update-btn">Download</button>
+    </div>
+
+    <!-- Main Content -->
+    <main class="content">
+      <!-- Connect View -->
+      <section id="view-connect" class="view active">
+        <div class="power-section">
+          <div id="power-ring" class="power-ring">
+            <button id="power-btn" class="power-btn" aria-label="Toggle VPN">
+              <svg id="power-icon" class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M12 2v8" />
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              </svg>
+              <div id="power-spinner" class="spinner hidden"></div>
+              <span id="power-label" class="power-label">CONNECT</span>
+            </button>
+          </div>
+          <div id="timer" class="timer">00:00:00</div>
+          <p id="substatus" class="substatus">Tap the button to secure your connection</p>
+        </div>
+
+        <div class="stats-grid">
+          <div class="card stat-card">
+            <div class="stat-header">
+              <span class="stat-badge down">↓</span>
+              <span class="stat-title">DOWNLOAD</span>
+            </div>
+            <div id="rx-speed" class="stat-value">0 B/s</div>
+            <div id="rx-total" class="stat-total">Total: 0 B</div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="stat-header">
+              <span class="stat-badge up">↑</span>
+              <span class="stat-title">UPLOAD</span>
+            </div>
+            <div id="tx-speed" class="stat-value">0 B/s</div>
+            <div id="tx-total" class="stat-total">Total: 0 B</div>
+          </div>
+        </div>
+
+        <div id="active-server-card" class="card server-summary" role="button" tabindex="0">
+          <!-- Populated by JS -->
+        </div>
+      </section>
+
+      <!-- Servers View -->
+      <section id="view-servers" class="view">
+        <div class="servers-header">
+          <h2>Servers</h2>
+          <div style="display:flex;gap:8px;">
+            <button id="btn-free-servers" class="btn-secondary">⚡ Free Servers</button>
+            <button id="btn-add-server" class="btn-primary">+ Add</button>
+          </div>
+        </div>
+        <div id="servers-list" class="servers-list">
+          <!-- Populated by JS -->
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="connect">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2L4 5.5v6.5c0 5.25 3.4 9.95 8 11 4.6-1.05 8-5.75 8-11V5.5L12 2z" />
+        </svg>
+        <span>Connect</span>
+      </button>
+      <button class="nav-btn" data-tab="servers">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="4" width="18" height="6" rx="2" />
+          <rect x="3" y="14" width="18" height="6" rx="2" />
+          <circle cx="7" cy="7" r="1" fill="currentColor" />
+          <circle cx="7" cy="17" r="1" fill="currentColor" />
+        </svg>
+        <span>Servers</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Add / Edit Server Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-title">Add Server</h3>
+        <button id="modal-close" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <form id="server-form">
+        <input type="hidden" id="field-id" />
+        <div class="form-row">
+          <div class="form-group flex-2">
+            <label for="field-name">Server Name</label>
+            <input id="field-name" type="text" placeholder="e.g. Home VPS" required />
+          </div>
+          <div class="form-group flex-1">
+            <label for="field-region">Tag / Region</label>
+            <input id="field-region" type="text" placeholder="e.g. SG" />
+          </div>
+        </div>
+        <div class="form-group">
+          <div class="label-row">
+            <label for="field-config">WireGuard (.conf) or OpenVPN (.ovpn)</label>
+            <label class="import-link">
+              Import .conf / .ovpn
+              <input id="file-import" type="file" accept=".conf,.ovpn,.txt" hidden />
+            </label>
+          </div>
+          <textarea
+            id="field-config"
+            rows="7"
+            placeholder="Paste WireGuard .conf OR ProtonVPN OpenVPN .ovpn here..."
+            required
+          ></textarea>
+        </div>
+        <div id="ovpn-auth-row" class="form-row hidden">
+          <div class="form-group flex-1">
+            <label for="field-username">OpenVPN Username</label>
+            <input id="field-username" type="text" placeholder="ProtonVPN OpenVPN user" />
+          </div>
+          <div class="form-group flex-1">
+            <label for="field-password">OpenVPN Password</label>
+            <input id="field-password" type="password" placeholder="Password" />
+          </div>
+        </div>
+        <button type="submit" class="btn-primary full-width">Save Server</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

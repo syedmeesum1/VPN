@@ -1,0 +1,8 @@
+node_modules/
+app/node_modules/
+app/android/
+*.conf
+*.ovpn
+auth.txt
+openvpn-status.log
+.DS_Store

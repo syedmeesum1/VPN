@@ -1,0 +1,6 @@
+{
+  "appId": "com.example.myvpn",
+  "appName": "MyVPN",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}
