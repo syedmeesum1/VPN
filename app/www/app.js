@@ -516,11 +516,35 @@ async function toggleVpn() {
           throw new Error('Add a WireGuard server first.');
         }
       }
-      await bridge.connect({
-        config: p.config,
-        username: p.username || '',
-        password: p.password || '',
-      });
+      const isVg = String(p.id).startsWith('vpngate-');
+      const candidates = isVg
+        ? [p, ...state.profiles.filter((item) => item.id !== p.id && String(item.id).startsWith('vpngate-')).slice(0, 2)]
+        : [p];
+
+      let lastErr = null;
+      let connectedProf = null;
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        if (i > 0) {
+          substatusEl.textContent = `Trying backup server (${cand.name})...`;
+        }
+        try {
+          await bridge.connect({
+            config: cand.config,
+            username: cand.username || '',
+            password: cand.password || '',
+          });
+          connectedProf = cand;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!connectedProf) throw lastErr || new Error('Failed to connect.');
+      if (connectedProf.id !== p.id) {
+        state.selectedId = connectedProf.id;
+        await persist();
+      }
     }
     const s = await bridge.status();
     state.connected = s === 'UP';

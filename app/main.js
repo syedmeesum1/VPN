@@ -48,6 +48,22 @@ function isOpenVpnConfig(configText) {
   return !/\[Interface\]/i.test(configText) && (/\bremote\s+/i.test(configText) || /\bclient\b/i.test(configText));
 }
 
+function ensureOvpnDns(configText) {
+  if (/dhcp-option\s+dns/i.test(configText)) return configText;
+  return `${configText}\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n`;
+}
+
+async function hasInternetThroughTunnel() {
+  try {
+    const res = await fetch('https://clients3.google.com/generate_204', {
+      signal: AbortSignal.timeout(4500),
+    });
+    return res.status >= 200 && res.status < 400;
+  } catch {
+    return false;
+  }
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 430,
@@ -333,10 +349,12 @@ async function connectOpenVpn(config, username, password) {
   const authPath = path.join(dir, 'auth.txt');
 
   // Remove any bare auth-user-pass line so we can pass our auth file cleanly.
-  const cleaned = config
-    .split('\n')
-    .filter((line) => !/^\s*auth-user-pass(\s|$)/i.test(line))
-    .join('\n');
+  const cleaned = ensureOvpnDns(
+    config
+      .split('\n')
+      .filter((line) => !/^\s*auth-user-pass(\s|$)/i.test(line))
+      .join('\n')
+  );
   fs.writeFileSync(ovpnPath, cleaned, 'utf8');
   if (fs.existsSync(statusPath)) fs.unlinkSync(statusPath);
 
@@ -367,7 +385,14 @@ async function connectOpenVpn(config, username, password) {
         settled = true;
         clearTimeout(timer);
         openvpnConnected = true;
-        resolve(true);
+        setTimeout(async () => {
+          if (await hasInternetThroughTunnel()) {
+            resolve(true);
+          } else {
+            await stopOpenVpn();
+            reject(new Error('Server connected but internet did not route — try another server.'));
+          }
+        }, 700);
       } else if (!settled && /AUTH_FAILED/i.test(text)) {
         settled = true;
         clearTimeout(timer);

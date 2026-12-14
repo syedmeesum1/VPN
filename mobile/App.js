@@ -486,19 +486,47 @@ export default function App() {
       } else {
         shouldBeConnectedRef.current = true;
         let target = activeProfile;
+        let currentProfiles = profiles;
         if (!target) {
           setSubstatus('Loading free VPNGate servers...');
           const list = await fetchVpnGateServers();
           await persistProfiles(list, list[0].id);
+          currentProfiles = list;
           target = list[0];
         }
-        await VpnModule.connect(target.config, excludedApps);
+
+        // If using a VPNGate server, auto-try up to 3 servers if one is full/unreachable
+        const isVg = String(target.id).startsWith('vpngate-');
+        const candidates = isVg
+          ? [target, ...currentProfiles.filter((p) => p.id !== target.id && String(p.id).startsWith('vpngate-')).slice(0, 2)]
+          : [target];
+
+        let lastErr = null;
+        let connectedProfile = null;
+        for (let i = 0; i < candidates.length; i++) {
+          const cand = candidates[i];
+          if (i > 0) {
+            setSubstatus(`Trying backup server (${cand.name})...`);
+          }
+          try {
+            await VpnModule.connect(cand.config, excludedApps);
+            connectedProfile = cand;
+            break;
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (!connectedProfile) throw lastErr || new Error('Failed to connect.');
+        if (connectedProfile.id !== target.id) {
+          await persistProfiles(currentProfiles, connectedProfile.id);
+        }
+
         const st = await VpnModule.status();
         const isUp = st === 'UP';
         setConnected(isUp);
         if (isUp) {
           connectedAtRef.current = Date.now();
-          setSubstatus(isOpenVpn(target.config) ? 'Encrypted via OpenVPN' : 'Encrypted via WireGuard');
+          setSubstatus(isOpenVpn(connectedProfile.config) ? 'Encrypted via OpenVPN' : 'Encrypted via WireGuard');
           refreshPublicIp();
         } else {
           shouldBeConnectedRef.current = false;

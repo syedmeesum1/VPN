@@ -403,6 +403,26 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private String ensureOvpnDns(String cfg) {
+        if (cfg.toLowerCase().contains("dhcp-option dns")) return cfg;
+        return cfg + "\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n";
+    }
+
+    private boolean hasInternetThroughTunnel() {
+        try {
+            URL url = new URL("https://clients3.google.com/generate_204");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
+            conn.setInstanceFollowRedirects(false);
+            int code = conn.getResponseCode();
+            conn.disconnect();
+            return code >= 200 && code < 400;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private String injectWgExcludedApps(String cfg, List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return cfg;
         String joined = String.join(", ", excluded);
@@ -440,13 +460,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     ovpnMode = true;
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
-                    OpenVPNConfig ovpnCfg = new OpenVPNConfig("MyVPN", null, null, null, null, null, null, null, null, null, cfg);
+                    OpenVPNConfig ovpnCfg = new OpenVPNConfig("MyVPN", null, null, null, null, null, null, null, null, null, ensureOvpnDns(cfg));
                     String[] allowedApps = computeOvpnAllowedApps(excluded);
                     OpenVPNService.Companion.startService(ctx, ovpnCfg, null, allowedApps);
 
                     long deadline = System.currentTimeMillis() + 16000L;
                     while (System.currentTimeMillis() < deadline) {
                         if (isSystemVpnActive()) {
+                            Thread.sleep(600);
+                            if (!hasInternetThroughTunnel()) {
+                                OpenVPNService.Companion.stopService(ctx);
+                                ovpnMode = false;
+                                promise.reject("NO_NET", "Server connected but internet did not route — try another server.");
+                                return;
+                            }
                             promise.resolve(true);
                             return;
                         }
@@ -480,7 +507,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
                 if (!gotRx) {
                     try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
-                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Servers -> Free (VPNGate) use karein!");
+                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Use VPNGate Free servers!");
+                    return;
+                }
+                if (!hasInternetThroughTunnel()) {
+                    try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                    promise.reject("NO_NET", "WireGuard connected but no internet — server or DNS unreachable.");
                     return;
                 }
                 promise.resolve(true);
