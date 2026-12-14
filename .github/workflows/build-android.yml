@@ -27,6 +27,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install Capacitor & generate Android project
         working-directory: app
         run: |
@@ -49,6 +52,9 @@ jobs:
               implementation "com.wireguard.android:tunnel:1.0.20230706"
           }
           EOF
+
+          # Add Google Maven Central mirror to avoid 429 rate limits on GitHub runners
+          sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        mavenCentral()|g' android/build.gradle || true
 
           # Register VpnPlugin in MainActivity.java
           MAIN_ACT="android/app/src/main/java/com/example/myvpn/MainActivity.java"
