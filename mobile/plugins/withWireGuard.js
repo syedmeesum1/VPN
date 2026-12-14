@@ -38,10 +38,17 @@ module.exports = function withWireGuard(config) {
   config = withMainApplication(config, (cfg) => {
     let contents = cfg.modResults.contents;
     if (!contents.includes('VpnPackage()')) {
-      contents = contents.replace(
-        /PackageList\(this\)\.packages\.apply\s*\{/,
-        'PackageList(this).packages.apply {\n              add(VpnPackage())'
-      );
+      if (contents.includes('val packages = PackageList(this).packages')) {
+        contents = contents.replace(
+          'val packages = PackageList(this).packages',
+          'val packages = PackageList(this).packages\n            packages.add(VpnPackage())'
+        );
+      } else {
+        contents = contents.replace(
+          /PackageList\(this\)\.packages\.apply\s*\{/,
+          'PackageList(this).packages.apply {\n              add(VpnPackage())'
+        );
+      }
       cfg.modResults.contents = contents;
     }
     return cfg;

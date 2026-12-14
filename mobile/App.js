@@ -387,7 +387,23 @@ export default function App() {
                   <ActivityIndicator size="large" color="#fff" />
                 ) : (
                   <>
-                    <Text style={[styles.powerGlyph, connected && { color: '#06201C' }]}>⏻</Text>
+                    <View style={styles.powerIconWrap}>
+                      <View
+                        style={[
+                          styles.powerCircle,
+                          { borderColor: connected ? '#06201C' : COLORS.text },
+                        ]}
+                      />
+                      <View
+                        style={[
+                          styles.powerStem,
+                          {
+                            backgroundColor: connected ? '#06201C' : COLORS.text,
+                            borderColor: connected ? COLORS.accent : COLORS.surface,
+                          },
+                        ]}
+                      />
+                    </View>
                     <Text style={[styles.powerLabel, connected && { color: '#06201C' }]}>
                       {connected ? 'TAP TO STOP' : 'CONNECT'}
                     </Text>
@@ -671,7 +687,28 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accent,
     borderColor: '#5EEAD4',
   },
-  powerGlyph: { fontSize: 42, color: COLORS.text },
+  powerIconWrap: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
+  },
+  powerCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 3.5,
+  },
+  powerStem: {
+    position: 'absolute',
+    top: 1,
+    width: 10,
+    height: 20,
+    borderRadius: 4,
+    borderLeftWidth: 3,
+    borderRightWidth: 3,
+  },
   powerLabel: { fontSize: 11, fontWeight: '800', color: COLORS.muted, marginTop: 4, letterSpacing: 1 },
   timer: { fontSize: 28, fontWeight: '700', color: COLORS.muted, marginTop: 16, fontFamily: 'monospace' },
   substatus: { fontSize: 12, color: COLORS.muted, marginTop: 4 },
