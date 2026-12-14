@@ -383,17 +383,21 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }).start();
     }
 
-    private String readOwnVpnLogs() {
+    private String readOvpnDiagLog() {
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-t", "30", "OpenVPNThreadv3:E", "*:S"});
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (!line.startsWith("---------")) sb.append(line).append(" ");
+            Process p = Runtime.getRuntime().exec(new String[]{
+                "logcat", "-d", "-t", "30", "-s", "OpenVPNThreadv3:*", "VpnStatusLog:*", "OpenVPNService:*"
+            });
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String last = "";
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.contains("error") || line.contains("Error") || line.contains("WARN") || line.contains("NOPROCESS") || line.contains("parse")) {
+                        last = line.trim();
+                    }
+                }
+                return last.length() > 160 ? last.substring(last.length() - 160) : last;
             }
-            String out = sb.toString().trim();
-            return out.length() > 180 ? out.substring(out.length() - 180) : out;
         } catch (Exception e) {
             return "";
         }
@@ -450,10 +454,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     }
                     OpenVPNService.Companion.stopService(ctx);
                     ovpnMode = false;
-                    String errDetail = readOwnVpnLogs();
-                    promise.reject("OVPN", errDetail.isEmpty()
+                    String diag = readOvpnDiagLog();
+                    promise.reject("OVPN", diag.isEmpty()
                         ? "OpenVPN connection timed out. Try another VPNGate server."
-                        : "OpenVPN failed: " + errDetail);
+                        : "OpenVPN failed: " + diag);
                     return;
                 }
 
