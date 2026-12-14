@@ -1,7 +1,12 @@
 package com.example.myvpn;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.TrafficStats;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -16,6 +21,8 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
+import com.tim.openvpn.configuration.OpenVPNConfig;
+import com.tim.openvpn.service.OpenVPNService;
 import com.wireguard.android.backend.GoBackend;
 import com.wireguard.android.backend.Statistics;
 import com.wireguard.android.backend.Tunnel;
@@ -38,6 +45,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private GoBackend backend;
     private String pendingConfig;
     private Promise pendingPromise;
+    private boolean ovpnMode = false;
+    private long ovpnBaseRx = 0L;
+    private long ovpnBaseTx = 0L;
 
     private final Tunnel tunnel = new Tunnel() {
         @Override
@@ -107,7 +117,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
     public void disconnect(Promise promise) {
         new Thread(() -> {
             try {
-                getBackend().setState(tunnel, Tunnel.State.DOWN, null);
+                try {
+                    getBackend().setState(tunnel, Tunnel.State.DOWN, null);
+                } catch (Exception ignored) {}
+                if (ovpnMode) {
+                    OpenVPNService.Companion.stopService(getReactApplicationContext());
+                    ovpnMode = false;
+                }
                 promise.resolve(true);
             } catch (Exception e) {
                 promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
@@ -118,24 +134,49 @@ public class VpnModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void status(Promise promise) {
         try {
-            promise.resolve(getBackend().getState(tunnel).name());
-        } catch (Exception e) {
-            promise.resolve("DOWN");
-        }
+            if (getBackend().getState(tunnel) == Tunnel.State.UP) {
+                promise.resolve("UP");
+                return;
+            }
+        } catch (Exception ignored) {}
+        promise.resolve(isSystemVpnActive() ? "UP" : "DOWN");
     }
 
     @ReactMethod
     public void stats(Promise promise) {
         WritableMap map = Arguments.createMap();
         try {
-            Statistics s = getBackend().getStatistics(tunnel);
-            map.putDouble("rx", (double) s.totalRx());
-            map.putDouble("tx", (double) s.totalTx());
+            if (ovpnMode) {
+                long rx = Math.max(0L, TrafficStats.getTotalRxBytes() - ovpnBaseRx);
+                long tx = Math.max(0L, TrafficStats.getTotalTxBytes() - ovpnBaseTx);
+                map.putDouble("rx", (double) rx);
+                map.putDouble("tx", (double) tx);
+            } else {
+                Statistics s = getBackend().getStatistics(tunnel);
+                map.putDouble("rx", (double) s.totalRx());
+                map.putDouble("tx", (double) s.totalTx());
+            }
         } catch (Exception e) {
             map.putDouble("rx", 0);
             map.putDouble("tx", 0);
         }
         promise.resolve(map);
+    }
+
+    private boolean isSystemVpnActive() {
+        ConnectivityManager cm = (ConnectivityManager) getReactApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        for (Network net : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isOpenVpnConfig(String cfg) {
+        return !cfg.contains("[Interface]") && (cfg.contains("remote ") || cfg.contains("<ca>"));
     }
 
     @ReactMethod
@@ -295,6 +336,30 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private void startTunnel(String cfg, Promise promise) {
         new Thread(() -> {
             try {
+                if (isOpenVpnConfig(cfg)) {
+                    try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                    ReactApplicationContext ctx = getReactApplicationContext();
+                    ovpnMode = true;
+                    ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
+                    ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
+                    OpenVPNConfig ovpnCfg = new OpenVPNConfig("MyVPN", null, null, null, null, null, null, null, null, null, cfg);
+                    OpenVPNService.Companion.startService(ctx, ovpnCfg, null, new String[0]);
+
+                    long deadline = System.currentTimeMillis() + 16000L;
+                    while (System.currentTimeMillis() < deadline) {
+                        if (isSystemVpnActive()) {
+                            promise.resolve(true);
+                            return;
+                        }
+                        Thread.sleep(500);
+                    }
+                    OpenVPNService.Companion.stopService(ctx);
+                    ovpnMode = false;
+                    promise.reject("OVPN", "OpenVPN connection timed out. Try another VPNGate server.");
+                    return;
+                }
+
+                ovpnMode = false;
                 Config config = Config.parse(new ByteArrayInputStream(cfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
                 promise.resolve(true);

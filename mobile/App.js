@@ -43,6 +43,37 @@ const COLORS = {
   muted: '#94A3B8',
 };
 
+function isOpenVpn(config) {
+  return !/\[Interface\]/i.test(config || '') && (/\bremote\s+/i.test(config || '') || /<ca>/i.test(config || ''));
+}
+
+function parseEndpoint(config) {
+  if (isOpenVpn(config)) {
+    const m = (config || '').match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
+    return m ? `${m[1]}:${m[2] || '443'}` : 'OpenVPN';
+  }
+  return parseWgField(config, 'Endpoint') || 'WireGuard';
+}
+
+function decodeBase64(b64) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  const clean = (b64 || '').replace(/[^A-Za-z0-9+/=]/g, '');
+  let out = '';
+  for (let i = 0; i < clean.length; i += 4) {
+    const e1 = chars.indexOf(clean[i]);
+    const e2 = chars.indexOf(clean[i + 1]);
+    const e3 = chars.indexOf(clean[i + 2]);
+    const e4 = chars.indexOf(clean[i + 3]);
+    const c1 = (e1 << 2) | (e2 >> 4);
+    const c2 = ((e2 & 15) << 4) | (e3 >> 2);
+    const c3 = ((e3 & 3) << 6) | e4;
+    out += String.fromCharCode(c1);
+    if (e3 !== 64 && e3 !== -1) out += String.fromCharCode(c2);
+    if (e4 !== 64 && e4 !== -1) out += String.fromCharCode(c3);
+  }
+  return out;
+}
+
 function parseWgField(config, key) {
   const target = key.toLowerCase();
   for (const raw of (config || '').split('\n')) {
@@ -262,32 +293,53 @@ export default function App() {
     }
   }
 
-  async function addFreeServers() {
-    if (!VpnModule?.registerWarp) {
-      Alert.alert('Error', 'Native VPN module is not available.');
-      return;
+  const [loadingFree, setLoadingFree] = useState(false);
+
+  async function fetchVpnGateServers() {
+    const res = await fetch('https://www.vpngate.net/api/iphone/');
+    if (!res.ok) throw new Error(`VPNGate failed (HTTP ${res.status})`);
+    const text = await res.text();
+    const lines = text.split(/\r?\n/).filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
+    const tcp = [];
+    const other = [];
+    for (const line of lines) {
+      const cols = line.split(',');
+      if (cols.length < 15) continue;
+      const ip = cols[1];
+      const ping = cols[3] || '?';
+      const speed = ((parseInt(cols[4], 10) || 0) / 1e6).toFixed(1);
+      const country = cols[5] || 'Unknown';
+      const cc = cols[6] || 'VPN';
+      const b64 = cols[14];
+      if (!b64) continue;
+      const cfg = decodeBase64(b64);
+      if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
+      const item = {
+        id: `vpngate-${ip.replace(/\./g, '-')}`,
+        name: `${country} (${ip})`,
+        region: `${cc} • ${speed} Mbps • ${ping}ms`,
+        config: cfg,
+      };
+      if (/^\s*proto\s+tcp/im.test(cfg)) tcp.push(item);
+      else other.push(item);
     }
+    const list = [...tcp, ...other].slice(0, 15);
+    if (list.length === 0) throw new Error('No free VPNGate servers available right now.');
+    return list;
+  }
+
+  async function addFreeServers() {
+    setLoadingFree(true);
     try {
-      const base = await VpnModule.registerWarp();
-      const variants = [
-        { suffix: '2408', label: 'Cloudflare WARP (Port 2408)', region: 'Auto • Fast', ep: '162.159.193.10:2408' },
-        { suffix: '4500', label: 'Cloudflare WARP (Port 4500)', region: 'Auto • Alt 1', ep: '162.159.192.8:4500' },
-        { suffix: '500', label: 'Cloudflare WARP (Port 500)', region: 'Auto • Alt 2', ep: '162.159.192.8:500' },
-        { suffix: '1701', label: 'Cloudflare WARP (Port 1701)', region: 'Auto • Alt 3', ep: '162.159.195.1:1701' },
-        { suffix: '854', label: 'Cloudflare WARP (Port 854)', region: 'Auto • Alt 4', ep: '162.159.192.1:854' },
-      ];
-      const generated = variants.map((v) => ({
-        id: `warp-${v.suffix}-${Date.now()}`,
-        name: v.label,
-        region: v.region,
-        config: base.config.replace(/^(Endpoint\s*=\s*).*$/im, `$1${v.ep}`),
-      }));
-      const customOnly = profiles.filter((p) => !String(p.id).startsWith('warp-'));
-      const merged = [...generated, ...customOnly];
-      await persistProfiles(merged, generated[0].id);
-      Alert.alert('Ready', '5 free WARP servers added!');
+      const list = await fetchVpnGateServers();
+      const customOnly = profiles.filter((p) => !String(p.id).startsWith('vpngate-'));
+      const merged = [...list, ...customOnly];
+      await persistProfiles(merged, list[0].id);
+      Alert.alert('Ready', `Loaded ${list.length} free VPNGate servers!`);
     } catch (err) {
       Alert.alert('Error', err?.message || String(err));
+    } finally {
+      setLoadingFree(false);
     }
   }
 
@@ -315,9 +367,10 @@ export default function App() {
         shouldBeConnectedRef.current = true;
         let target = activeProfile;
         if (!target) {
-          setSubstatus('Setting up free Cloudflare WARP...');
-          target = await VpnModule.registerWarp();
-          await persistProfiles([target], target.id);
+          setSubstatus('Loading free VPNGate servers...');
+          const list = await fetchVpnGateServers();
+          await persistProfiles(list, list[0].id);
+          target = list[0];
         }
         await VpnModule.connect(target.config);
         const st = await VpnModule.status();
@@ -325,7 +378,7 @@ export default function App() {
         setConnected(isUp);
         if (isUp) {
           connectedAtRef.current = Date.now();
-          setSubstatus('Your traffic is encrypted via WireGuard');
+          setSubstatus(isOpenVpn(target.config) ? 'Encrypted via OpenVPN' : 'Encrypted via WireGuard');
         } else {
           shouldBeConnectedRef.current = false;
         }
@@ -352,8 +405,9 @@ export default function App() {
       Alert.alert('Required', 'Please enter a server name.');
       return;
     }
-    if (!cfg.includes('[Interface]') || !cfg.includes('[Peer]')) {
-      Alert.alert('Invalid Config', 'WireGuard config must contain [Interface] and [Peer].');
+    const wgValid = cfg.includes('[Interface]') && cfg.includes('[Peer]');
+    if (!wgValid && !isOpenVpn(cfg)) {
+      Alert.alert('Invalid Config', 'Paste a valid WireGuard (.conf) or OpenVPN (.ovpn) config.');
       return;
     }
     const id = editId || String(Date.now());
@@ -476,7 +530,7 @@ export default function App() {
                   <View style={{ flex: 1 }}>
                     <Text style={styles.serverName}>{activeProfile.name}</Text>
                     <Text style={styles.serverMeta}>
-                      {activeProfile.region} • {parseWgField(activeProfile.config, 'Endpoint') || 'WireGuard'}
+                      {activeProfile.region} • {parseEndpoint(activeProfile.config)}
                     </Text>
                   </View>
                   <Text style={styles.switchText}>Switch ›</Text>
@@ -484,18 +538,22 @@ export default function App() {
                 <View style={styles.divider} />
                 <View style={styles.rowBetween}>
                   <Text style={styles.chipText}>
-                    Tunnel: {parseWgField(activeProfile.config, 'Address') || 'Auto'}
+                    {isOpenVpn(activeProfile.config)
+                      ? 'Protocol: OpenVPN'
+                      : `Tunnel: ${parseWgField(activeProfile.config, 'Address') || 'Auto'}`}
                   </Text>
                   <Text style={styles.chipText}>
-                    DNS: {parseWgField(activeProfile.config, 'DNS') || 'Default'}
+                    {isOpenVpn(activeProfile.config)
+                      ? 'Auth: Certificate'
+                      : `DNS: ${parseWgField(activeProfile.config, 'DNS') || 'Default'}`}
                   </Text>
                 </View>
               </View>
             ) : (
               <View style={styles.rowBetween}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.serverName}>Auto-Setup Ready (Free WARP)</Text>
-                  <Text style={styles.serverMeta}>Tap Connect, or tap here to add a custom server</Text>
+                  <Text style={styles.serverName}>Auto-Setup Ready (Free VPNGate)</Text>
+                  <Text style={styles.serverMeta}>Tap Connect, or tap here to pick a country</Text>
                 </View>
                 <Text style={styles.switchText}>Servers ›</Text>
               </View>
@@ -523,8 +581,14 @@ export default function App() {
           <View style={[styles.rowBetween, { marginBottom: 14 }]}>
             <Text style={styles.pageTitle}>Servers</Text>
             <View style={{ flexDirection: 'row', gap: 8 }}>
-              <TouchableOpacity style={styles.btnSecondary} onPress={addFreeServers}>
-                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 13 }}>⚡ Free</Text>
+              <TouchableOpacity
+                disabled={loadingFree}
+                style={styles.btnSecondary}
+                onPress={addFreeServers}
+              >
+                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 13 }}>
+                  {loadingFree ? 'Loading...' : '⚡ Free'}
+                </Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.btnPrimary} onPress={() => openEditor()}>
                 <Text style={styles.btnPrimaryText}>+ Add</Text>
@@ -560,7 +624,7 @@ export default function App() {
                     <View style={{ flex: 1 }}>
                       <Text style={styles.serverName}>{item.name}</Text>
                       <Text style={styles.serverMeta}>
-                        {item.region} • {parseWgField(item.config, 'Endpoint') || 'WireGuard'}
+                        {item.region} • {parseEndpoint(item.config)}
                       </Text>
                     </View>
                     {!(isSelected && connected) && (

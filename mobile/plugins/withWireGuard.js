@@ -22,13 +22,14 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 2. Add WireGuard dependency to app/build.gradle
+  // 2. Add WireGuard + OpenVPN dependencies to app/build.gradle
   config = withAppBuildGradle(config, (cfg) => {
-    const dep = 'implementation("com.wireguard.android:tunnel:1.0.20230706")';
+    const wgDep = 'implementation("com.wireguard.android:tunnel:1.0.20230706")';
+    const ovpnDep = 'implementation("io.github.tim06:openvpn:1.1.3")';
     if (!cfg.modResults.contents.includes('com.wireguard.android:tunnel')) {
       cfg.modResults.contents = cfg.modResults.contents.replace(
         /dependencies\s*\{/,
-        `dependencies {\n    ${dep}`
+        `dependencies {\n    ${wgDep}\n    ${ovpnDep}`
       );
     }
     return cfg;
