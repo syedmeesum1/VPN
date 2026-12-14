@@ -383,6 +383,22 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }).start();
     }
 
+    private String readOwnVpnLogs() {
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-t", "30", "OpenVPNThreadv3:E", "*:S"});
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (!line.startsWith("---------")) sb.append(line).append(" ");
+            }
+            String out = sb.toString().trim();
+            return out.length() > 180 ? out.substring(out.length() - 180) : out;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private String injectWgExcludedApps(String cfg, List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return cfg;
         String joined = String.join(", ", excluded);
@@ -434,7 +450,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     }
                     OpenVPNService.Companion.stopService(ctx);
                     ovpnMode = false;
-                    promise.reject("OVPN", "OpenVPN connection timed out. Try another VPNGate server.");
+                    String errDetail = readOwnVpnLogs();
+                    promise.reject("OVPN", errDetail.isEmpty()
+                        ? "OpenVPN connection timed out. Try another VPNGate server."
+                        : "OpenVPN failed: " + errDetail);
                     return;
                 }
 
