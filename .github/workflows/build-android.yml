@@ -21,11 +21,11 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Set up Java 17
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Install Capacitor & generate Android project
         working-directory: app
@@ -37,7 +37,7 @@ jobs:
         working-directory: app
         run: |
           mkdir -p android/app/src/main/java/com/example/myvpn
-          cp android-plugin/VpnPlugin.kt android/app/src/main/java/com/example/myvpn/VpnPlugin.kt
+          cp android-plugin/VpnPlugin.java android/app/src/main/java/com/example/myvpn/VpnPlugin.java
 
           # Set minSdk to 24
           sed -i 's/minSdkVersion .*/minSdkVersion 24/' android/variables.gradle || true
