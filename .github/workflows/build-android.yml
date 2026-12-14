@@ -39,9 +39,8 @@ jobs:
           mkdir -p android/app/src/main/java/com/example/myvpn
           cp android-plugin/VpnPlugin.java android/app/src/main/java/com/example/myvpn/VpnPlugin.java
 
-          # Set minSdk to 24
-          sed -i 's/minSdkVersion .*/minSdkVersion 24/' android/variables.gradle || true
-          sed -i 's/minSdk .*/minSdk 24/' android/app/build.gradle || true
+          # Set minSdkVersion to 24 (preserve '=' in variables.gradle)
+          sed -i 's/minSdkVersion *= *[0-9]*/minSdkVersion = 24/' android/variables.gradle || true
 
           # Add WireGuard tunnel dependency + Kotlin support if missing
           cat >> android/app/build.gradle << 'EOF'
