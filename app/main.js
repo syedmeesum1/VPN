@@ -3,6 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
+const net = require('net');
+const dgram = require('dgram');
 
 const TUNNEL_NAME = 'myvpn';
 const WIREGUARD_EXE = 'C:\\Program Files\\WireGuard\\wireguard.exe';
@@ -11,6 +13,7 @@ const OPENVPN_EXE = 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe';
 
 let openvpnProc = null;
 let openvpnConnected = false;
+let wgBridge = null;
 let mainWin = null;
 let tray = null;
 let isQuitting = false;
@@ -274,6 +277,96 @@ ipcMain.handle('vpngate:fetch', async () => {
   return list;
 });
 
+function excludeIpFromAll(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return '0.0.0.0/0';
+  }
+  const ipNum = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+  const cidrs = [];
+  for (let bit = 31; bit >= 0; bit--) {
+    const flipped = (ipNum ^ (1 << bit)) >>> 0;
+    const prefix = 32 - bit;
+    const mask = (0xffffffff << bit) >>> 0;
+    const netNum = (flipped & mask) >>> 0;
+    cidrs.push(`${(netNum >>> 24) & 255}.${(netNum >>> 16) & 255}.${(netNum >>> 8) & 255}.${netNum & 255}/${prefix}`);
+  }
+  return cidrs.join(', ');
+}
+
+function stopWgTcpBridge() {
+  if (wgBridge) {
+    try { wgBridge.udp.close(); } catch {}
+    try { wgBridge.tcp.destroy(); } catch {}
+    wgBridge = null;
+  }
+}
+
+function startWgTcpBridge(remoteHost, remotePort) {
+  stopWgTcpBridge();
+  return new Promise((resolve, reject) => {
+    const udp = dgram.createSocket('udp4');
+    const tcp = net.createConnection({ host: remoteHost, port: remotePort });
+    tcp.setNoDelay(true);
+
+    let settled = false;
+    let clientAddr = null;
+    let clientPort = null;
+    let buf = Buffer.alloc(0);
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        stopWgTcpBridge();
+        reject(new Error(`TCP bridge timeout (${remoteHost}:${remotePort})`));
+      }
+    }, 6000);
+
+    tcp.on('connect', () => {
+      udp.bind(0, '127.0.0.1', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const localPort = udp.address().port;
+        wgBridge = { udp, tcp };
+        resolve(localPort);
+      });
+    });
+
+    udp.on('message', (msg, rinfo) => {
+      clientAddr = rinfo.address;
+      clientPort = rinfo.port;
+      if (tcp.destroyed) return;
+      const hdr = Buffer.allocUnsafe(2);
+      hdr.writeUInt16BE(msg.length, 0);
+      tcp.write(Buffer.concat([hdr, msg]));
+    });
+
+    tcp.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const len = buf.readUInt16BE(0);
+        if (len > 4096) { stopWgTcpBridge(); return; }
+        if (buf.length < 2 + len) break;
+        const pkt = buf.subarray(2, 2 + len);
+        buf = buf.subarray(2 + len);
+        if (clientAddr && clientPort) {
+          udp.send(pkt, clientPort, clientAddr);
+        }
+      }
+    });
+
+    tcp.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        stopWgTcpBridge();
+        reject(new Error(`TCP bridge error: ${err.message}`));
+      }
+    });
+  });
+}
+
 async function stopTunnelAndWait() {
   await execFileAsync(WIREGUARD_EXE, ['/uninstalltunnelservice', TUNNEL_NAME]);
   for (let i = 0; i < 20; i++) {
@@ -434,15 +527,29 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
   }
 
   await stopOpenVpn();
+  stopWgTcpBridge();
+
+  let finalConfig = config;
+  const tcpMatch = config.match(/^\s*#\s*wg-tcp:\s*([^\s:]+):(\d+)/im);
+  if (tcpMatch) {
+    const remoteHost = tcpMatch[1];
+    const remotePort = Number.parseInt(tcpMatch[2], 10);
+    const localPort = await startWgTcpBridge(remoteHost, remotePort);
+    const allowed = excludeIpFromAll(remoteHost);
+    finalConfig = finalConfig
+      .replace(/^(Endpoint\s*=\s*).*$/im, `$1127.0.0.1:${localPort}`)
+      .replace(/^(AllowedIPs\s*=\s*).*$/im, `$1${allowed}`);
+  }
+
   const confPath = getTunnelConfigPath();
-  await startTunnelWithConfig(confPath, config);
+  await startTunnelWithConfig(confPath, finalConfig);
 
   if (await waitForHandshake(3500)) {
     return true;
   }
 
   // If Cloudflare WARP endpoint didn't handshake (e.g. ISP blocks UDP 2408), try alternate ports/IPs.
-  const isWarp = /Endpoint\s*=\s*(engage\.cloudflareclient\.com|162\.159\.)/i.test(config);
+  const isWarp = /Endpoint\s*=\s*(engage\.cloudflareclient\.com|162\.159\.)/i.test(finalConfig);
   if (isWarp) {
     const fallbacks = [
       '162.159.192.8:4500',
@@ -453,7 +560,7 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
       '162.159.192.1:854',
     ];
     for (const ep of fallbacks) {
-      const altConfig = config.replace(/^(Endpoint\s*=\s*).*$/im, `$1${ep}`);
+      const altConfig = finalConfig.replace(/^(Endpoint\s*=\s*).*$/im, `$1${ep}`);
       await startTunnelWithConfig(confPath, altConfig);
       if (await waitForHandshake(3000)) {
         return true;
@@ -463,6 +570,7 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
 
   // Never leave a dead tunnel up (it kills internet).
   await stopTunnelAndWait();
+  stopWgTcpBridge();
   throw new Error(
     isWarp
       ? 'Handshake failed — aapka ISP/network Cloudflare WARP UDP ports block kar raha hai. ProtonVPN (.ovpn TCP) ya apna VPS server use karein.'
@@ -472,6 +580,7 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
 
 ipcMain.handle('vpn:disconnect', async () => {
   await stopOpenVpn();
+  stopWgTcpBridge();
   if (!fs.existsSync(WIREGUARD_EXE)) return true;
   await stopTunnelAndWait();
   return true;
@@ -523,6 +632,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  stopWgTcpBridge();
   if (openvpnProc) {
     try { openvpnProc.kill(); } catch {}
   }

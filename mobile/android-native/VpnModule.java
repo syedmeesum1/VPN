@@ -34,12 +34,17 @@ import com.wireguard.config.Config;
 import com.wireguard.crypto.KeyPair;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
@@ -60,6 +65,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private boolean ovpnMode = false;
     private long ovpnBaseRx = 0L;
     private long ovpnBaseTx = 0L;
+    private volatile boolean bridgeRunning = false;
+    private Socket bridgeTcp;
+    private DatagramSocket bridgeUdp;
 
     private final Tunnel tunnel = new Tunnel() {
         @Override
@@ -172,6 +180,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 try {
                     getBackend().setState(tunnel, Tunnel.State.DOWN, null);
                 } catch (Exception ignored) {}
+                stopWgTcpBridge();
                 if (ovpnMode) {
                     OpenVPNService.Companion.stopService(getReactApplicationContext());
                     ovpnMode = false;
@@ -427,6 +436,101 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private void stopWgTcpBridge() {
+        bridgeRunning = false;
+        try { if (bridgeUdp != null) bridgeUdp.close(); } catch (Exception ignored) {}
+        try { if (bridgeTcp != null) bridgeTcp.close(); } catch (Exception ignored) {}
+        bridgeUdp = null;
+        bridgeTcp = null;
+    }
+
+    private String excludeIpFromAll(String ip) {
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return "0.0.0.0/0";
+        try {
+            long ipNum = 0;
+            for (String p : parts) {
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) return "0.0.0.0/0";
+                ipNum = (ipNum << 8) | v;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int bit = 31; bit >= 0; bit--) {
+                long flipped = ipNum ^ (1L << bit);
+                int prefix = 32 - bit;
+                long mask = (0xFFFFFFFFL << bit) & 0xFFFFFFFFL;
+                long net = flipped & mask;
+                if (sb.length() > 0) sb.append(", ");
+                sb.append((net >> 24) & 255).append(".")
+                  .append((net >> 16) & 255).append(".")
+                  .append((net >> 8) & 255).append(".")
+                  .append(net & 255).append("/").append(prefix);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "0.0.0.0/0";
+        }
+    }
+
+    private int startWgTcpBridge(String remoteHost, int remotePort) throws Exception {
+        stopWgTcpBridge();
+        Socket tcp = new Socket();
+        tcp.connect(new InetSocketAddress(remoteHost, remotePort), 6000);
+        tcp.setTcpNoDelay(true);
+        DatagramSocket udp = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        int localPort = udp.getLocalPort();
+
+        bridgeTcp = tcp;
+        bridgeUdp = udp;
+        bridgeRunning = true;
+
+        final InetAddress[] clientAddr = new InetAddress[1];
+        final int[] clientPort = new int[1];
+        final DataOutputStream dos = new DataOutputStream(tcp.getOutputStream());
+        final DataInputStream dis = new DataInputStream(tcp.getInputStream());
+
+        // UDP -> TCP thread
+        new Thread(() -> {
+            byte[] buf = new byte[4096];
+            while (bridgeRunning) {
+                try {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    udp.receive(pkt);
+                    clientAddr[0] = pkt.getAddress();
+                    clientPort[0] = pkt.getPort();
+                    synchronized (dos) {
+                        dos.writeShort(pkt.getLength());
+                        dos.write(pkt.getData(), pkt.getOffset(), pkt.getLength());
+                        dos.flush();
+                    }
+                } catch (Exception e) {
+                    break;
+                }
+            }
+            stopWgTcpBridge();
+        }).start();
+
+        // TCP -> UDP thread
+        new Thread(() -> {
+            while (bridgeRunning) {
+                try {
+                    int len = dis.readUnsignedShort();
+                    if (len <= 0 || len > 4096) break;
+                    byte[] data = new byte[len];
+                    dis.readFully(data);
+                    if (clientAddr[0] != null && clientPort[0] > 0) {
+                        udp.send(new DatagramPacket(data, len, clientAddr[0], clientPort[0]));
+                    }
+                } catch (Exception e) {
+                    break;
+                }
+            }
+            stopWgTcpBridge();
+        }).start();
+
+        return localPort;
+    }
+
     private String injectWgExcludedApps(String cfg, List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return cfg;
         String joined = String.join(", ", excluded);
@@ -490,7 +594,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
 
                 ovpnMode = false;
+                stopWgTcpBridge();
                 String finalCfg = injectWgExcludedApps(cfg, excluded);
+                java.util.regex.Matcher tcpM = java.util.regex.Pattern
+                    .compile("(?im)^\\s*#\\s*wg-tcp:\\s*([^\\s:]+):(\\d+)")
+                    .matcher(finalCfg);
+                if (tcpM.find()) {
+                    String rHost = tcpM.group(1);
+                    int rPort = Integer.parseInt(tcpM.group(2));
+                    int lPort = startWgTcpBridge(rHost, rPort);
+                    String allowed = excludeIpFromAll(rHost);
+                    finalCfg = finalCfg
+                        .replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1127.0.0.1:" + lPort)
+                        .replaceAll("(?im)^(AllowedIPs\\s*=\\s*).*$", "$1" + allowed);
+                }
                 Config config = Config.parse(new ByteArrayInputStream(finalCfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
 
@@ -508,7 +625,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
                 if (!gotRx) {
                     try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
-                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Use VPNGate Free servers!");
+                    stopWgTcpBridge();
+                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Use VPNGate or wg-tcp!");
                     return;
                 }
                 promise.resolve(true);
