@@ -543,7 +543,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     // Without an MTU, WireGuard uses 1420, which is too big for many mobile/WiFi links:
     // the handshake works but larger packets (web pages) are silently dropped.
     private String ensureWgMtu(String cfg) {
-        if (cfg.matches("(?ims).*^\\s*MTU\\s*=.*") return cfg;
+        if (cfg.matches("(?ims).*^\\s*MTU\\s*=.*")) return cfg;
         return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nMTU = 1280");
     }
 
