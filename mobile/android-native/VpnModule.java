@@ -540,6 +540,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nExcludedApplications = " + joined);
     }
 
+    // Without an MTU, WireGuard uses 1420, which is too big for many mobile/WiFi links:
+    // the handshake works but larger packets (web pages) are silently dropped.
+    private String ensureWgMtu(String cfg) {
+        if (cfg.matches("(?ims).*^\\s*MTU\\s*=.*")) return cfg;
+        return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nMTU = 1280");
+    }
+
     private String[] computeOvpnAllowedApps(List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return new String[0];
         ReactApplicationContext ctx = getReactApplicationContext();
@@ -595,12 +602,15 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
                 ovpnMode = false;
                 stopWgTcpBridge();
-                String finalCfg = injectWgExcludedApps(cfg, excluded);
+                String finalCfg = ensureWgMtu(injectWgExcludedApps(cfg, excluded));
                 java.util.regex.Matcher tcpM = java.util.regex.Pattern
                     .compile("(?im)^\\s*#\\s*wg-tcp:\\s*([^\\s:]+):(\\d+)")
                     .matcher(finalCfg);
                 if (tcpM.find()) {
-                    String rHost = tcpM.group(1);
+                    // Resolve the bridge host to an IP first: excludeIpFromAll only accepts IPs, and a
+                    // hostname would fall back to 0.0.0.0/0, sending the bridge's own TCP socket into the
+                    // tunnel (routing loop: "connected" but no internet).
+                    String rHost = InetAddress.getByName(tcpM.group(1)).getHostAddress();
                     int rPort = Integer.parseInt(tcpM.group(2));
                     int lPort = startWgTcpBridge(rHost, rPort);
                     String allowed = excludeIpFromAll(rHost);
@@ -611,8 +621,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 Config config = Config.parse(new ByteArrayInputStream(finalCfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
 
-                // Verify WireGuard actually receives handshake/traffic within 4s so dead tunnels don't kill internet.
-                long deadline = System.currentTimeMillis() + 4000L;
+                // Verify WireGuard actually receives handshake/traffic so dead tunnels don't kill internet.
+                // Mobile data can take several seconds for the first handshake, so allow 8s.
+                long deadline = System.currentTimeMillis() + 8000L;
                 boolean gotRx = false;
                 while (System.currentTimeMillis() < deadline) {
                     try {

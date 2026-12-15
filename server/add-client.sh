@@ -27,7 +27,9 @@ cat > "clients/${NAME}.conf" <<EOF
 [Interface]
 PrivateKey = ${PRIV}
 Address = ${WG_NET}.${IP}/32
-DNS = 1.1.1.1
+DNS = 1.1.1.1, 8.8.8.8
+# 1280 works on mobile data (4G/5G) where the default 1420 silently drops packets
+MTU = 1280
 
 [Peer]
 PublicKey = $(cat server.pub)

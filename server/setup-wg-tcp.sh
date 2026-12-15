@@ -7,6 +7,12 @@ set -euo pipefail
 TCP_PORT=${1:-8443}
 WG_PORT=51820
 
+if ! command -v node >/dev/null; then
+  apt-get update
+  apt-get install -y nodejs
+fi
+NODE_BIN=$(command -v node)
+
 cat > /usr/local/bin/wg-tcp-bridge.js << 'JSEOF'
 const net = require('net');
 const dgram = require('dgram');
@@ -60,7 +66,7 @@ After=network.target wg-quick@wg0.service
 [Service]
 Environment=TCP_PORT=${TCP_PORT}
 Environment=WG_PORT=${WG_PORT}
-ExecStart=/usr/bin/node /usr/local/bin/wg-tcp-bridge.js
+ExecStart=${NODE_BIN} /usr/local/bin/wg-tcp-bridge.js
 Restart=always
 RestartSec=2
 

@@ -20,15 +20,20 @@ cat > wg0.conf <<EOF
 Address = ${WG_NET}.1/24
 ListenPort = ${WG_PORT}
 PrivateKey = $(cat server.key)
-PostUp   = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o ${IFACE} -j MASQUERADE
-PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o ${IFACE} -j MASQUERADE
+PostUp   = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -A FORWARD -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -o ${IFACE} -j MASQUERADE; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -D FORWARD -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -o ${IFACE} -j MASQUERADE; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 EOF
 
 echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
 sysctl --system >/dev/null
 
 systemctl enable --now wg-quick@wg0
-command -v ufw >/dev/null && ufw allow ${WG_PORT}/udp || true
+if command -v ufw >/dev/null; then
+  ufw allow ${WG_PORT}/udp || true
+  # ufw drops forwarded packets by default, which lets the handshake succeed but blocks all traffic
+  sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+  ufw reload >/dev/null 2>&1 || true
+fi
 
 install -m 755 "$(dirname "$(readlink -f "$0")")/add-client.sh" /usr/local/bin/wg-add-client 2>/dev/null || true
 echo "Server ready. Add a device with: sudo wg-add-client phone1"
