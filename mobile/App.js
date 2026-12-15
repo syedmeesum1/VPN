@@ -54,7 +54,23 @@ function isOpenVpn(config) {
   return !/\[Interface\]/i.test(config || '') && (/\bremote\s+/i.test(config || '') || /<ca>/i.test(config || ''));
 }
 
+// "# wg-tls:" = Stealth (WireGuard hidden inside HTTPS on 443), "# wg-tcp:" = plain WireGuard over TCP.
+function bridgeInfo(config) {
+  const m = (config || '').match(/^\s*#\s*wg-(tcp|tls):\s*([^\s:]+):(\d+)/im);
+  return m ? { mode: m[1].toLowerCase(), host: m[2], port: m[3] } : null;
+}
+
+function protocolLabel(config) {
+  if (isOpenVpn(config)) return 'OpenVPN';
+  const b = bridgeInfo(config);
+  if (b?.mode === 'tls') return 'Stealth (TLS 443)';
+  if (b?.mode === 'tcp') return 'WireGuard TCP';
+  return 'WireGuard';
+}
+
 function parseEndpoint(config) {
+  const b = bridgeInfo(config);
+  if (b) return `${b.host}:${b.port}`;
   if (isOpenVpn(config)) {
     const m = (config || '').match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
     return m ? `${m[1]}:${m[2] || '443'}` : 'OpenVPN';
@@ -253,7 +269,7 @@ export default function App() {
               if (after === 'UP') {
                 setConnected(true);
                 connectedAtRef.current = Date.now();
-                setSubstatus('Your traffic is encrypted via WireGuard');
+                setSubstatus(`Encrypted via ${protocolLabel(activeProfile.config)}`);
               }
             } catch {
               // retry on next tick
@@ -528,7 +544,7 @@ export default function App() {
         setConnected(isUp);
         if (isUp) {
           connectedAtRef.current = Date.now();
-          setSubstatus(isOpenVpn(connectedProfile.config) ? 'Encrypted via OpenVPN' : 'Encrypted via WireGuard');
+          setSubstatus(`Encrypted via ${protocolLabel(connectedProfile.config)}`);
           refreshPublicIp();
         } else {
           shouldBeConnectedRef.current = false;
@@ -699,14 +715,12 @@ export default function App() {
                 <View style={styles.divider} />
                 <View style={styles.rowBetween}>
                   <Text style={styles.chipText}>
-                    {isOpenVpn(activeProfile.config)
-                      ? 'Protocol: OpenVPN'
-                      : `Tunnel: ${parseWgField(activeProfile.config, 'Address') || 'Auto'}`}
+                    {`Protocol: ${protocolLabel(activeProfile.config)}`}
                   </Text>
                   <Text style={styles.chipText}>
                     {isOpenVpn(activeProfile.config)
                       ? 'Auth: Certificate'
-                      : `DNS: ${parseWgField(activeProfile.config, 'DNS') || 'Default'}`}
+                      : `DNS: ${parseWgField(activeProfile.config, 'DNS') || '1.1.1.1 (auto)'}`}
                   </Text>
                 </View>
               </View>
@@ -782,7 +796,7 @@ export default function App() {
               <View style={{ alignItems: 'center', marginTop: 48 }}>
                 <Text style={styles.serverName}>No Servers Added</Text>
                 <Text style={[styles.serverMeta, { textAlign: 'center', marginTop: 6 }]}>
-                  Tap + Add to paste your WireGuard config, or tap Connect on the main tab for free WARP.
+                  Tap 📷 QR to scan the Stealth config from your VPS (setup-stealth.sh), or + Add to paste it.
                 </Text>
               </View>
             }

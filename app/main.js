@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const net = require('net');
 const dgram = require('dgram');
+const tls = require('tls');
 
 const TUNNEL_NAME = 'myvpn';
 const WIREGUARD_EXE = 'C:\\Program Files\\WireGuard\\wireguard.exe';
@@ -302,12 +303,23 @@ function stopWgTcpBridge() {
   }
 }
 
-function startWgTcpBridge(remoteHost, remotePort) {
+// stealth = { sni, key, pin } for "# wg-tls:" configs: WireGuard hidden inside TLS on port 443,
+// so DPI only sees normal HTTPS. The server's self-signed cert is pinned by SHA-256.
+function startWgTcpBridge(remoteHost, remotePort, stealth = null) {
   stopWgTcpBridge();
   return new Promise((resolve, reject) => {
     const udp = dgram.createSocket('udp4');
-    const tcp = net.createConnection({ host: remoteHost, port: remotePort });
+    const tcp = stealth
+      ? tls.connect({
+          host: remoteHost,
+          port: remotePort,
+          servername: stealth.sni || 'www.bing.com',
+          rejectUnauthorized: false,
+          ALPNProtocols: ['http/1.1'],
+        })
+      : net.createConnection({ host: remoteHost, port: remotePort });
     tcp.setNoDelay(true);
+    const readyEvent = stealth ? 'secureConnect' : 'connect';
 
     let settled = false;
     let clientAddr = null;
@@ -322,7 +334,22 @@ function startWgTcpBridge(remoteHost, remotePort) {
       }
     }, 6000);
 
-    tcp.on('connect', () => {
+    tcp.on(readyEvent, () => {
+      if (stealth) {
+        const cert = tcp.getPeerCertificate();
+        const fp = cert && cert.raw ? crypto.createHash('sha256').update(cert.raw).digest('hex') : '';
+        if (stealth.pin && fp !== stealth.pin) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            try { tcp.destroy(); } catch {}
+            try { udp.close(); } catch {}
+            reject(new Error('Stealth server certificate mismatch'));
+          }
+          return;
+        }
+        if (stealth.key) tcp.write(Buffer.from(stealth.key, 'hex'));
+      }
       udp.bind(0, '127.0.0.1', () => {
         if (settled) return;
         settled = true;
@@ -530,11 +557,18 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
   stopWgTcpBridge();
 
   let finalConfig = config;
-  const tcpMatch = config.match(/^\s*#\s*wg-tcp:\s*([^\s:]+):(\d+)/im);
+  const tcpMatch = config.match(/^\s*#\s*wg-(tcp|tls):\s*([^\s:]+):(\d+)([^\n]*)$/im);
   if (tcpMatch) {
-    const remoteHost = tcpMatch[1];
-    const remotePort = Number.parseInt(tcpMatch[2], 10);
-    const localPort = await startWgTcpBridge(remoteHost, remotePort);
+    const remoteHost = tcpMatch[2];
+    const remotePort = Number.parseInt(tcpMatch[3], 10);
+    let stealth = null;
+    if (tcpMatch[1].toLowerCase() === 'tls') {
+      stealth = {};
+      for (const [, k, v] of (tcpMatch[4] || '').matchAll(/(\w+)=(\S+)/g)) {
+        stealth[k.toLowerCase()] = k.toLowerCase() === 'pin' ? v.replace(/:/g, '').toLowerCase() : v;
+      }
+    }
+    const localPort = await startWgTcpBridge(remoteHost, remotePort, stealth);
     const allowed = excludeIpFromAll(remoteHost);
     finalConfig = finalConfig
       .replace(/^(Endpoint\s*=\s*).*$/im, `$1127.0.0.1:${localPort}`)

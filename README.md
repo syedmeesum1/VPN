@@ -13,6 +13,23 @@ sudo wg-add-client mypc       # prints a config + QR code
 ```
 Open UDP port `51820` in your cloud provider's firewall.
 
+### Stealth mode (recommended in Pakistan / anywhere with DPI blocking)
+Plain WireGuard is easy for ISP firewalls (DPI) to spot and throttle. Stealth mode hides
+WireGuard inside an ordinary-looking HTTPS (TLS) connection on port **443**, so the ISP
+only sees normal web traffic. Anyone probing the port without the secret key gets an
+nginx "404 Not Found" page.
+```bash
+sudo bash setup-stealth.sh                 # client "phone-stealth", port 443, SNI www.bing.com
+sudo bash setup-stealth.sh laptop 443      # another device
+```
+Open **TCP 443** in your cloud provider's firewall. The script prints a config + QR code
+that starts with `# wg-tls: <ip>:443 sni=... key=... pin=...`. In the app: **Servers -> 📷 QR**
+(or **+ Add** and paste). All traffic, including DNS (1.1.1.1), goes through the tunnel,
+so blocked sites and apps (Telegram etc.) work and the ISP cannot see which sites you open.
+
+Tip: on Android, *Settings -> Network -> VPN -> MyVPN -> Always-on VPN + Block connections
+without VPN* makes sure nothing leaks if the tunnel drops.
+
 ## 2. Windows App (Node.js + Electron)
 Prerequisites:
 - Node.js (installed)

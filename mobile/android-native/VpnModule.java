@@ -54,6 +54,15 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.security.MessageDigest;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import org.json.JSONObject;
 
 public class VpnModule extends ReactContextBaseJavaModule {
@@ -66,8 +75,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private long ovpnBaseRx = 0L;
     private long ovpnBaseTx = 0L;
     private volatile boolean bridgeRunning = false;
-    private Socket bridgeTcp;
+    private volatile long bridgeGen = 0L;
+    private volatile Socket bridgeTcp;
+    private volatile DataOutputStream bridgeOut;
     private DatagramSocket bridgeUdp;
+
+    /** Where the WireGuard-over-TCP bridge connects; tls=true is the stealth (HTTPS look-alike) mode. */
+    private static class BridgeTarget {
+        String host;
+        int port;
+        boolean tls;
+        String sni;
+        byte[] key;
+        String pin;
+    }
 
     private final Tunnel tunnel = new Tunnel() {
         @Override
@@ -438,10 +459,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
     private void stopWgTcpBridge() {
         bridgeRunning = false;
+        bridgeGen++;
         try { if (bridgeUdp != null) bridgeUdp.close(); } catch (Exception ignored) {}
         try { if (bridgeTcp != null) bridgeTcp.close(); } catch (Exception ignored) {}
         bridgeUdp = null;
         bridgeTcp = null;
+        bridgeOut = null;
     }
 
     private String excludeIpFromAll(String ip) {
@@ -472,63 +495,184 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
     }
 
-    private int startWgTcpBridge(String remoteHost, int remotePort) throws Exception {
+    private static byte[] hexToBytes(String hex) {
+        String h = hex.trim();
+        byte[] out = new byte[h.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(h.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        byte[] d = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : d) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    // Opens one bridge connection. In TLS (stealth) mode the ISP only sees a normal HTTPS
+    // handshake with an ordinary SNI. The server's self-signed cert is pinned by SHA-256;
+    // WireGuard inside still does the real end-to-end encryption and authentication.
+    private Socket openBridgeSocket(BridgeTarget t) throws Exception {
+        Socket raw = new Socket();
+        raw.connect(new InetSocketAddress(t.host, t.port), 7000);
+        raw.setTcpNoDelay(true);
+        raw.setKeepAlive(true);
+        if (!t.tls) return raw;
+
+        final String pin = t.pin;
+        TrustManager tm = new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                if (pin == null || pin.isEmpty()) return;
+                try {
+                    if (chain == null || chain.length == 0 || !pin.equalsIgnoreCase(sha256Hex(chain[0].getEncoded()))) {
+                        throw new CertificateException("Stealth server certificate mismatch");
+                    }
+                } catch (CertificateException ce) {
+                    throw ce;
+                } catch (Exception e) {
+                    throw new CertificateException(e);
+                }
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[]{tm}, null);
+        String sni = (t.sni != null && !t.sni.isEmpty()) ? t.sni : "www.bing.com";
+        SSLSocket ssl = (SSLSocket) ctx.getSocketFactory().createSocket(raw, sni, t.port, true);
+        try {
+            SSLParameters params = ssl.getSSLParameters();
+            params.setServerNames(Collections.singletonList(new SNIHostName(sni)));
+            ssl.setSSLParameters(params);
+        } catch (Exception ignored) {}
+        ssl.setSoTimeout(10000);
+        ssl.startHandshake();
+        ssl.setSoTimeout(0);
+        OutputStream os = ssl.getOutputStream();
+        if (t.key != null) os.write(t.key);
+        os.flush();
+        return ssl;
+    }
+
+    // Local UDP <-> remote TCP/TLS bridge for WireGuard. If the TCP link drops (Wi-Fi <-> 4G
+    // switch, NAT timeout) it reconnects by itself; WireGuard just re-handshakes over the new link.
+    private int startWgTcpBridge(BridgeTarget t) throws Exception {
         stopWgTcpBridge();
-        Socket tcp = new Socket();
-        tcp.connect(new InetSocketAddress(remoteHost, remotePort), 6000);
-        tcp.setTcpNoDelay(true);
+        Socket first = openBridgeSocket(t); // fail fast if the server is unreachable
         DatagramSocket udp = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
         int localPort = udp.getLocalPort();
 
-        bridgeTcp = tcp;
+        final long gen = ++bridgeGen;
         bridgeUdp = udp;
+        bridgeTcp = first;
+        bridgeOut = new DataOutputStream(first.getOutputStream());
         bridgeRunning = true;
 
         final InetAddress[] clientAddr = new InetAddress[1];
         final int[] clientPort = new int[1];
-        final DataOutputStream dos = new DataOutputStream(tcp.getOutputStream());
-        final DataInputStream dis = new DataInputStream(tcp.getInputStream());
 
-        // UDP -> TCP thread
+        // UDP (WireGuard) -> TCP thread. Packets are dropped while reconnecting; WireGuard retries.
         new Thread(() -> {
             byte[] buf = new byte[4096];
-            while (bridgeRunning) {
+            while (bridgeRunning && gen == bridgeGen) {
                 try {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     udp.receive(pkt);
                     clientAddr[0] = pkt.getAddress();
                     clientPort[0] = pkt.getPort();
-                    synchronized (dos) {
-                        dos.writeShort(pkt.getLength());
-                        dos.write(pkt.getData(), pkt.getOffset(), pkt.getLength());
-                        dos.flush();
+                    DataOutputStream out = bridgeOut;
+                    Socket sock = bridgeTcp;
+                    if (out == null) continue;
+                    try {
+                        synchronized (out) {
+                            out.writeShort(pkt.getLength());
+                            out.write(pkt.getData(), pkt.getOffset(), pkt.getLength());
+                            out.flush();
+                        }
+                    } catch (Exception writeErr) {
+                        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
                     }
                 } catch (Exception e) {
-                    break;
+                    break; // UDP socket closed => bridge stopped
                 }
             }
-            stopWgTcpBridge();
         }).start();
 
-        // TCP -> UDP thread
+        // TCP -> UDP thread, which also re-dials the server when the link breaks.
         new Thread(() -> {
-            while (bridgeRunning) {
+            int backoff = 500;
+            while (bridgeRunning && gen == bridgeGen) {
+                Socket sock = bridgeTcp;
+                if (sock == null) {
+                    try {
+                        Thread.sleep(backoff);
+                        if (!bridgeRunning || gen != bridgeGen) break;
+                        sock = openBridgeSocket(t);
+                        if (!bridgeRunning || gen != bridgeGen) { sock.close(); break; }
+                        bridgeOut = new DataOutputStream(sock.getOutputStream());
+                        bridgeTcp = sock;
+                        backoff = 500;
+                    } catch (Exception e) {
+                        backoff = Math.min(backoff * 2, 5000);
+                        continue;
+                    }
+                }
                 try {
-                    int len = dis.readUnsignedShort();
-                    if (len <= 0 || len > 4096) break;
-                    byte[] data = new byte[len];
-                    dis.readFully(data);
-                    if (clientAddr[0] != null && clientPort[0] > 0) {
-                        udp.send(new DatagramPacket(data, len, clientAddr[0], clientPort[0]));
+                    DataInputStream dis = new DataInputStream(sock.getInputStream());
+                    while (bridgeRunning && gen == bridgeGen) {
+                        int len = dis.readUnsignedShort();
+                        if (len <= 0 || len > 4096) throw new Exception("bad frame");
+                        byte[] data = new byte[len];
+                        dis.readFully(data);
+                        if (clientAddr[0] != null && clientPort[0] > 0) {
+                            udp.send(new DatagramPacket(data, len, clientAddr[0], clientPort[0]));
+                        }
                     }
                 } catch (Exception e) {
-                    break;
+                    try { sock.close(); } catch (Exception ignored) {}
+                    if (gen == bridgeGen) {
+                        bridgeOut = null;
+                        bridgeTcp = null;
+                    }
                 }
             }
-            stopWgTcpBridge();
         }).start();
 
         return localPort;
+    }
+
+    // Parses "# wg-tcp: host:port" (plain TCP) or
+    // "# wg-tls: host:port sni=... key=<hex> pin=<sha256 hex>" (stealth TLS) from a WireGuard config.
+    private BridgeTarget parseBridgeTarget(String cfg) throws Exception {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?im)^\\s*#\\s*wg-(tcp|tls):\\s*([^\\s:]+):(\\d+)([^\\n]*)$")
+            .matcher(cfg);
+        if (!m.find()) return null;
+        BridgeTarget t = new BridgeTarget();
+        t.tls = "tls".equalsIgnoreCase(m.group(1));
+        // Resolve to an IP first: excludeIpFromAll only accepts IPs, and a hostname would fall
+        // back to 0.0.0.0/0, sending the bridge's own socket into the tunnel (routing loop).
+        t.host = InetAddress.getByName(m.group(2)).getHostAddress();
+        t.port = Integer.parseInt(m.group(3));
+        String opts = m.group(4) != null ? m.group(4) : "";
+        java.util.regex.Matcher kv = java.util.regex.Pattern.compile("(\\w+)=([^\\s]+)").matcher(opts);
+        while (kv.find()) {
+            String k = kv.group(1).toLowerCase();
+            String v = kv.group(2);
+            if (k.equals("sni")) t.sni = v;
+            else if (k.equals("key")) t.key = hexToBytes(v);
+            else if (k.equals("pin")) t.pin = v.replace(":", "").toLowerCase();
+        }
+        return t;
     }
 
     private String injectWgExcludedApps(String cfg, List<String> excluded) {
@@ -545,6 +689,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private String ensureWgMtu(String cfg) {
         if (cfg.matches("(?ims).*^\\s*MTU\\s*=.*")) return cfg;
         return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nMTU = 1280");
+    }
+
+    // Without DNS the phone keeps using the ISP's resolver, which in Pakistan returns fake/blocked
+    // answers for blocked sites (and leaks which sites you visit). Force encrypted-tunnel DNS.
+    private String ensureWgDns(String cfg) {
+        if (cfg.matches("(?ims).*^\\s*DNS\\s*=.*")) return cfg;
+        return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = 1.1.1.1, 8.8.8.8");
     }
 
     private String[] computeOvpnAllowedApps(List<String> excluded) {
@@ -602,18 +753,11 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
                 ovpnMode = false;
                 stopWgTcpBridge();
-                String finalCfg = ensureWgMtu(injectWgExcludedApps(cfg, excluded));
-                java.util.regex.Matcher tcpM = java.util.regex.Pattern
-                    .compile("(?im)^\\s*#\\s*wg-tcp:\\s*([^\\s:]+):(\\d+)")
-                    .matcher(finalCfg);
-                if (tcpM.find()) {
-                    // Resolve the bridge host to an IP first: excludeIpFromAll only accepts IPs, and a
-                    // hostname would fall back to 0.0.0.0/0, sending the bridge's own TCP socket into the
-                    // tunnel (routing loop: "connected" but no internet).
-                    String rHost = InetAddress.getByName(tcpM.group(1)).getHostAddress();
-                    int rPort = Integer.parseInt(tcpM.group(2));
-                    int lPort = startWgTcpBridge(rHost, rPort);
-                    String allowed = excludeIpFromAll(rHost);
+                String finalCfg = ensureWgDns(ensureWgMtu(injectWgExcludedApps(cfg, excluded)));
+                BridgeTarget bt = parseBridgeTarget(finalCfg);
+                if (bt != null) {
+                    int lPort = startWgTcpBridge(bt);
+                    String allowed = excludeIpFromAll(bt.host);
                     finalCfg = finalCfg
                         .replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1127.0.0.1:" + lPort)
                         .replaceAll("(?im)^(AllowedIPs\\s*=\\s*).*$", "$1" + allowed);
@@ -637,7 +781,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 if (!gotRx) {
                     try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                     stopWgTcpBridge();
-                    promise.reject("WG_BLOCKED", "WireGuard handshake failed (ISP UDP block). Use VPNGate or wg-tcp!");
+                    promise.reject("WG_BLOCKED", bt != null && bt.tls
+                        ? "Stealth server se handshake nahi hua. VPS pe 'systemctl status wg-tls-bridge' check karein."
+                        : "WireGuard handshake failed (ISP UDP block). Apne VPS pe setup-stealth.sh chala kar Stealth server add karein.");
                     return;
                 }
                 promise.resolve(true);
