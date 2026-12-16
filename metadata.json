@@ -1,0 +1,5 @@
+{
+  "name": "MyVPN Stealth Suite",
+  "description": "High-speed Stealth WireGuard TLS-443 and OpenVPN suite built for Pakistan ISP DPI bypass, unblocking Telegram, streaming, and restricted websites across Android, Windows, and Web.",
+  "requestFramePermissions": []
+}

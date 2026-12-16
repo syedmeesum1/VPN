@@ -9,3 +9,6 @@ mobile/.expo/
 auth.txt
 openvpn-status.log
 .DS_Store
+dist/
+.env
+

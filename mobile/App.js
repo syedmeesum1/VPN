@@ -9,6 +9,7 @@ import {
   Linking,
   Modal,
   NativeModules,
+  PermissionsAndroid,
   Platform,
   SafeAreaView,
   ScrollView,
@@ -26,11 +27,29 @@ import { StatusBar } from 'expo-status-bar';
 
 const { VpnModule } = NativeModules;
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const GITHUB_REPO = 'syedmeesum1/VPN';
+const MIRROR_API_BASE = 'https://ais-pre-dfmlbvfto3oqzpe7ktad6y-1033730977882.asia-southeast1.run.app';
 const PROFILES_KEY = 'myvpn_profiles_v1';
 const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
 const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
+const DNS_MODE_KEY = 'myvpn_dns_mode_v1';
+
+function applyDnsToConfig(config, dnsMode) {
+  const pair = dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '1.0.0.1'];
+  if (isOpenVpn(config)) {
+    const cleaned = (config || '')
+      .split('\n')
+      .filter((l) => !/^\s*dhcp-option\s+dns\b/i.test(l))
+      .join('\n');
+    return `${cleaned}\ndhcp-option DNS ${pair[0]}\ndhcp-option DNS ${pair[1]}\n`;
+  }
+  const dnsStr = `${pair[0]}, ${pair[1]}`;
+  if (/^\s*DNS\s*=/im.test(config || '')) {
+    return config.replace(/^\s*DNS\s*=.*$/im, `DNS = ${dnsStr}`);
+  }
+  return (config || '').replace(/\[Interface\]/i, `[Interface]\nDNS = ${dnsStr}`);
+}
 
 const COLORS = {
   bg: '#0B0F19',
@@ -149,6 +168,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
+  const [dnsMode, setDnsMode] = useState('adblock');
   const [substatus, setSubstatus] = useState('Tap the button to secure your connection');
 
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -177,6 +197,7 @@ export default function App() {
   const [appSearch, setAppSearch] = useState('');
   const [loadingApps, setLoadingApps] = useState(false);
   const [qrVisible, setQrVisible] = useState(false);
+  const [batteryOptimized, setBatteryOptimized] = useState(false);
   const [camPerm, requestCamPerm] = useCameraPermissions();
 
   const shouldBeConnectedRef = useRef(false);
@@ -185,6 +206,8 @@ export default function App() {
   const lastTxRef = useRef(0);
   const reconnectingRef = useRef(false);
   const busyRef = useRef(false);
+  const downCountRef = useRef(0);
+  const appStateRef = useRef(AppState.currentState || 'active');
 
   const activeProfile =
     profiles.find((p) => p.id === selectedId) || profiles[0] || null;
@@ -204,6 +227,8 @@ export default function App() {
         }
         const ar = await AsyncStorage.getItem(AUTO_RECONNECT_KEY);
         if (ar !== null) setAutoReconnect(ar !== 'false');
+        const dm = await AsyncStorage.getItem(DNS_MODE_KEY);
+        if (dm === 'cloudflare' || dm === 'adblock') setDnsMode(dm);
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
         if (ex) setExcludedApps(JSON.parse(ex));
         refreshPublicIp();
@@ -227,14 +252,50 @@ export default function App() {
             // ignore offline on startup
           }
         }
+        if (Platform.OS === 'android' && Platform.Version >= 33) {
+          try {
+            await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+          } catch {
+            // ignore
+          }
+        }
+        if (VpnModule?.isBatteryOptimized) {
+          try {
+            setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
+          } catch {
+            // ignore
+          }
+        }
       } catch {
         // ignore storage init error
       }
       checkForUpdates();
     })();
 
-    const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') checkForUpdates();
+    const appSub = AppState.addEventListener('change', async (nextState) => {
+      appStateRef.current = nextState;
+      if (nextState === 'active') {
+        checkForUpdates();
+        if (VpnModule?.isBatteryOptimized) {
+          try {
+            setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
+          } catch {
+            // ignore
+          }
+        }
+        if (VpnModule) {
+          try {
+            const st = await VpnModule.status();
+            if (st === 'UP') {
+              downCountRef.current = 0;
+              setConnected(true);
+              if (!connectedAtRef.current) connectedAtRef.current = Date.now();
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
     });
     const progSub = DeviceEventEmitter.addListener('updateProgress', (ev) => {
       if (typeof ev?.percent === 'number') setUpdatePct(ev.percent);
@@ -246,14 +307,17 @@ export default function App() {
     };
   }, []);
 
-  // Poll stats & handle auto-reconnect
+  // Poll stats ONLY while app is in foreground so JS never disrupts the tunnel while YouTube is open
   useEffect(() => {
     if (!connected && !shouldBeConnectedRef.current) return;
     const timer = setInterval(async () => {
-      if (!VpnModule) return;
+      if (!VpnModule || appStateRef.current !== 'active') return;
       try {
         const st = await VpnModule.status();
         if (st !== 'UP') {
+          downCountRef.current += 1;
+          // Require 3 consecutive DOWN ticks in foreground to ignore brief Wi-Fi/4G handoffs
+          if (downCountRef.current < 3) return;
           if (connected) {
             setConnected(false);
             setRxSpeed(0);
@@ -264,9 +328,10 @@ export default function App() {
             setBusy(true);
             setSubstatus('Connection lost — reconnecting...');
             try {
-              await VpnModule.connect(activeProfile.config, excludedApps);
+              await VpnModule.connect(applyDnsToConfig(activeProfile.config, dnsMode), excludedApps);
               const after = await VpnModule.status();
               if (after === 'UP') {
+                downCountRef.current = 0;
                 setConnected(true);
                 connectedAtRef.current = Date.now();
                 setSubstatus(`Encrypted via ${protocolLabel(activeProfile.config)}`);
@@ -281,6 +346,7 @@ export default function App() {
           return;
         }
 
+        downCountRef.current = 0;
         const s = await VpnModule.stats();
         const rx = s?.rx || 0;
         const tx = s?.tx || 0;
@@ -300,7 +366,7 @@ export default function App() {
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [connected, autoReconnect, activeProfile]);
+  }, [connected, autoReconnect, activeProfile, dnsMode, excludedApps]);
 
   async function persistProfiles(nextProfiles, nextSelectedId) {
     setProfiles(nextProfiles);
@@ -349,11 +415,25 @@ export default function App() {
   const [loadingFree, setLoadingFree] = useState(false);
 
   async function fetchVpnGateServers() {
+    // Try Cloud Run Singapore mirror first (unblocked in Pakistan & pre-sorted for TCP 443), fallback to direct VPNGate
+    try {
+      const mirrorRes = await fetch(`${MIRROR_API_BASE}/api/servers/vpngate`);
+      if (mirrorRes.ok) {
+        const payload = await mirrorRes.json();
+        if (Array.isArray(payload?.servers) && payload.servers.length > 0) {
+          return payload.servers.slice(0, 18);
+        }
+      }
+    } catch {
+      // fallback to direct vpngate
+    }
+
     const res = await fetch('https://www.vpngate.net/api/iphone/');
     if (!res.ok) throw new Error(`VPNGate failed (HTTP ${res.status})`);
     const text = await res.text();
     const lines = text.split(/\r?\n/).filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
-    const tcp = [];
+    const tcp443 = [];
+    const tcpOther = [];
     const other = [];
     for (const line of lines) {
       const cols = line.split(',');
@@ -367,21 +447,55 @@ export default function App() {
       if (!b64) continue;
       const cfg = decodeBase64(b64);
       if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
+      const isTcp = /^\s*proto\s+tcp/im.test(cfg);
+      const is443 = /^\s*remote\s+\S+\s+443\b/im.test(cfg);
       const item = {
         id: `vpngate-${ip.replace(/\./g, '-')}`,
         name: `${country} (${ip})`,
-        region: `${cc} • ${speed} Mbps • ${ping}ms`,
+        region: `${cc} • ${isTcp ? (is443 ? 'TCP 443' : 'TCP') : 'UDP'} • ${speed} Mbps`,
         countryCode: cc,
         speedNum: parseFloat(speed) || 0,
         pingNum: parseInt(ping, 10) || 9999,
         config: cfg,
       };
-      if (/^\s*proto\s+tcp/im.test(cfg)) tcp.push(item);
+      if (isTcp && is443) tcp443.push(item);
+      else if (isTcp) tcpOther.push(item);
       else other.push(item);
     }
-    const list = [...tcp, ...other].slice(0, 15);
+    const list = [...tcp443, ...tcpOther, ...other].slice(0, 18);
     if (list.length === 0) throw new Error('No free VPNGate servers available right now.');
     return list;
+  }
+
+  async function addWarpCleanServer() {
+    if (connected) {
+      Alert.alert('Connected', 'Disconnect first to switch to Cloudflare WARP+.');
+      return;
+    }
+    setLoadingFree(true);
+    try {
+      let warpItem = null;
+      if (VpnModule?.registerWarp) {
+        warpItem = await VpnModule.registerWarp();
+      } else {
+        const r = await fetch(`${MIRROR_API_BASE}/api/warp/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpointPreset: 'pk-4500', dnsMode }),
+        });
+        if (!r.ok) throw new Error('WARP registration failed');
+        const d = await r.json();
+        warpItem = d.profile;
+      }
+      const withoutOldWarp = profiles.filter((p) => !String(p.id).startsWith('warp-'));
+      const next = [warpItem, ...withoutOldWarp];
+      await persistProfiles(next, warpItem.id);
+      setTab('connect');
+    } catch (err) {
+      Alert.alert('WARP Error', err?.message || String(err));
+    } finally {
+      setLoadingFree(false);
+    }
   }
 
   async function refreshPublicIp() {
@@ -527,7 +641,7 @@ export default function App() {
             setSubstatus(`Trying backup server (${cand.name})...`);
           }
           try {
-            await VpnModule.connect(cand.config, excludedApps);
+            await VpnModule.connect(applyDnsToConfig(cand.config, dnsMode), excludedApps);
             connectedProfile = cand;
             break;
           } catch (e) {
@@ -674,6 +788,39 @@ export default function App() {
             <Text style={styles.substatus}>{substatus}</Text>
           </View>
 
+          {batteryOptimized && (
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                { marginBottom: 12, borderColor: COLORS.amber, backgroundColor: 'rgba(251,191,36,0.10)' },
+              ]}
+              onPress={async () => {
+                if (VpnModule?.requestBatteryExemption) {
+                  await VpnModule.requestBatteryExemption();
+                  setTimeout(async () => {
+                    try {
+                      setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
+                    } catch {
+                      // ignore
+                    }
+                  }, 1500);
+                }
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={[styles.serverName, { color: COLORS.amber, fontSize: 13.5 }]}>
+                  Keep VPN Active in YouTube &amp; All Apps
+                </Text>
+                <Text style={styles.serverMeta}>
+                  Tap here &amp; select &quot;Allow&quot; so phone battery saver never turns off VPN in background
+                </Text>
+              </View>
+              <Text style={{ color: COLORS.amber, fontWeight: '700', fontSize: 12 }}>Fix ›</Text>
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity
             style={[styles.card, styles.rowBetween, { marginBottom: 12, paddingVertical: 11 }]}
             onPress={refreshPublicIp}
@@ -753,6 +900,28 @@ export default function App() {
 
           <TouchableOpacity
             style={[styles.card, styles.rowBetween, { marginTop: 12 }]}
+            onPress={async () => {
+              const next = dnsMode === 'adblock' ? 'cloudflare' : 'adblock';
+              setDnsMode(next);
+              await AsyncStorage.setItem(DNS_MODE_KEY, next);
+            }}
+            activeOpacity={0.8}
+          >
+            <View style={{ flex: 1, paddingRight: 10 }}>
+              <Text style={styles.serverName}>
+                {dnsMode === 'adblock' ? 'Unfiltered + AdBlock DNS' : 'Cloudflare 1.1.1.1 Unfiltered'}
+              </Text>
+              <Text style={styles.serverMeta}>
+                {dnsMode === 'adblock'
+                  ? 'Blocks popup ads on restricted sites; unblocks Telegram & 18+'
+                  : 'Direct 1.1.1.1 encrypted tunnel DNS (no content filtering)'}
+              </Text>
+            </View>
+            <Text style={styles.switchText}>Switch ›</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.card, styles.rowBetween, { marginTop: 12 }]}
             onPress={openSplitTunnel}
             activeOpacity={0.8}
           >
@@ -771,14 +940,23 @@ export default function App() {
         <View style={styles.content}>
           <View style={[styles.rowBetween, { marginBottom: 14 }]}>
             <Text style={styles.pageTitle}>Servers</Text>
-            <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={{ flexDirection: 'row', gap: 6 }}>
+              <TouchableOpacity
+                disabled={loadingFree}
+                style={styles.btnSecondary}
+                onPress={addWarpCleanServer}
+              >
+                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12 }}>
+                  WARP+
+                </Text>
+              </TouchableOpacity>
               <TouchableOpacity
                 disabled={loadingFree}
                 style={styles.btnSecondary}
                 onPress={connectFastest}
               >
                 <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12 }}>
-                  {loadingFree ? '...' : '⚡ Fastest'}
+                  {loadingFree ? '...' : '⚡ TCP 443'}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.btnSecondary} onPress={openQrScanner}>

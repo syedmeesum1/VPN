@@ -1,0 +1,502 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const GITHUB_REPO = process.env.GITHUB_REPO || 'syedmeesum1/VPN';
+
+const WARP_PRESETS = [
+  {
+    id: 'pk-4500',
+    label: 'Pakistan Clean IP — Port 4500 (Recommended)',
+    endpoint: '188.114.96.3:4500',
+    note: 'Uses IPSec NAT-T UDP port 4500 on clean 188.114.96.x range; bypasses port 2408 ISP blocks.',
+  },
+  {
+    id: 'pk-500',
+    label: 'Pakistan Clean IP — Port 500 (IKEv2 Port)',
+    endpoint: '188.114.97.3:500',
+    note: 'Alternate Cloudflare edge block on UDP 500 for Jazz, Zong, and PTCL.',
+  },
+  {
+    id: 'pk-854',
+    label: 'Anti-Throttle — Port 854 (DNS-over-QUIC Port)',
+    endpoint: '162.159.192.1:854',
+    note: 'Routes WireGuard packets over port 854 when standard VPN UDP ports are throttled.',
+  },
+  {
+    id: 'pk-1701',
+    label: 'Mobile Data Fallback — Port 1701',
+    endpoint: '162.159.195.1:1701',
+    note: 'Useful on 4G/LTE mobile carriers where 2408 and 500 are filtered.',
+  },
+  {
+    id: 'default-2408',
+    label: 'Standard WARP — Port 2408',
+    endpoint: '162.159.193.10:2408',
+    note: 'Default Cloudflare WARP UDP port for unrestricted fiber networks.',
+  },
+] as const;
+
+function getDnsPair(dnsMode?: string): [string, string] {
+  if (dnsMode === 'adblock') return ['94.140.14.14', '94.140.15.15'];
+  if (dnsMode === 'google') return ['8.8.8.8', '8.8.4.4'];
+  return ['1.1.1.1', '1.0.0.1'];
+}
+
+function injectOpenVpnCleanDns(rawConfig: string, dnsMode?: string): string {
+  const [d1, d2] = getDnsPair(dnsMode);
+  const filtered = rawConfig
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(dhcp-option\s+dns|block-ipv6)\b/i.test(line))
+    .join('\n')
+    .trim();
+  const hasKeepalive = /^\s*(keepalive|ping)\s+/im.test(filtered);
+  return `${filtered}\ndhcp-option DNS ${d1}\ndhcp-option DNS ${d2}${hasKeepalive ? '' : '\nkeepalive 10 60'}\n`;
+}
+
+interface CachedVpnGate {
+  fetchedAt: number;
+  servers: Array<{
+    id: string;
+    name: string;
+    country: string;
+    countryCode: string;
+    ip: string;
+    port: number;
+    proto: 'TCP' | 'UDP';
+    isStealth443: boolean;
+    speedNum: number;
+    pingNum: number;
+    sessions: number;
+    region: string;
+    config: string;
+  }>;
+}
+
+let vpnGateCache: CachedVpnGate | null = null;
+const CACHE_TTL_MS = 3 * 60 * 1000;
+
+async function fetchLiveVpnGateServers() {
+  if (vpnGateCache && Date.now() - vpnGateCache.fetchedAt < CACHE_TTL_MS && vpnGateCache.servers.length > 0) {
+    return vpnGateCache.servers;
+  }
+
+  const res = await fetch('https://www.vpngate.net/api/iphone/', {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MyVPN/2.0',
+      Accept: 'text/plain,*/*',
+    },
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`VPNGate upstream returned HTTP ${res.status}`);
+  }
+
+  const text = await res.text();
+  const lines = text
+    .split(/\r?\n/)
+    .filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
+
+  const tcp443: CachedVpnGate['servers'] = [];
+  const tcpOther: CachedVpnGate['servers'] = [];
+  const udpOther: CachedVpnGate['servers'] = [];
+
+  for (const line of lines) {
+    const cols = line.split(',');
+    if (cols.length < 15) continue;
+
+    const ip = (cols[1] || '').trim();
+    const pingNum = Number.parseInt(cols[3] || '999', 10) || 999;
+    const speedBps = Number.parseInt(cols[4] || '0', 10) || 0;
+    const speedNum = Number((speedBps / 1e6).toFixed(1));
+    const country = (cols[5] || 'Unknown').trim();
+    const countryCode = (cols[6] || 'UN').trim().toUpperCase();
+    const sessions = Number.parseInt(cols[7] || '0', 10) || 0;
+    const b64 = (cols[14] || '').trim();
+
+    if (!ip || !b64) continue;
+
+    let rawCfg = '';
+    try {
+      rawCfg = Buffer.from(b64, 'base64').toString('utf8');
+    } catch {
+      continue;
+    }
+
+    if (!rawCfg.includes('remote ') || !rawCfg.includes('<ca>')) continue;
+
+    const protoMatch = rawCfg.match(/^\s*proto\s+(tcp|udp)/im);
+    const proto: 'TCP' | 'UDP' = protoMatch && protoMatch[1].toLowerCase().startsWith('tcp') ? 'TCP' : 'UDP';
+    const remoteMatch = rawCfg.match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
+    const port = remoteMatch && remoteMatch[2] ? Number.parseInt(remoteMatch[2], 10) : proto === 'TCP' ? 443 : 1194;
+    const isStealth443 = proto === 'TCP' && port === 443;
+
+    const item = {
+      id: `vpngate-${ip.replace(/\./g, '-')}-${port}`,
+      name: `${country} (${ip})`,
+      country,
+      countryCode,
+      ip,
+      port,
+      proto,
+      isStealth443,
+      speedNum,
+      pingNum,
+      sessions,
+      region: `${countryCode} • ${isStealth443 ? 'TCP 443' : `${proto} ${port}`} • ${speedNum} Mbps • ${pingNum}ms`,
+      config: rawCfg,
+    };
+
+    if (isStealth443) {
+      tcp443.push(item);
+    } else if (proto === 'TCP') {
+      tcpOther.push(item);
+    } else {
+      udpOther.push(item);
+    }
+  }
+
+  const sortByQuality = (a: CachedVpnGate['servers'][number], b: CachedVpnGate['servers'][number]) =>
+    b.speedNum - a.speedNum || a.pingNum - b.pingNum;
+
+  tcp443.sort(sortByQuality);
+  tcpOther.sort(sortByQuality);
+  udpOther.sort(sortByQuality);
+
+  const combined = [...tcp443, ...tcpOther, ...udpOther].slice(0, 32);
+  if (combined.length === 0) {
+    throw new Error('No active OpenVPN servers returned by VPNGate right now.');
+  }
+
+  vpnGateCache = {
+    fetchedAt: Date.now(),
+    servers: combined,
+  };
+  return combined;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '256kb' }));
+
+  // Allow MyVPN Android & Windows clients to use this server as an unblocked mirror in Pakistan
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'MyVPN Stealth Suite', timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/client-info', (req, res) => {
+    const xff = String(req.headers['x-forwarded-for'] || '');
+    const chain = xff
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const ip = chain[0] || req.socket.remoteAddress || 'Unknown';
+    res.json({
+      ip,
+      forwardedChain: chain,
+      userAgent: String(req.headers['user-agent'] || ''),
+      relayRegion: 'Asia-Southeast (Singapore Cloud Relay)',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/servers/vpngate', async (req, res) => {
+    try {
+      const dnsMode = typeof req.query.dns === 'string' ? req.query.dns : 'adblock';
+      const rawServers = await fetchLiveVpnGateServers();
+      const servers = rawServers.map((s) => ({
+        ...s,
+        config: injectOpenVpnCleanDns(s.config, dnsMode),
+      }));
+      res.json({
+        count: servers.length,
+        cachedAt: vpnGateCache ? new Date(vpnGateCache.fetchedAt).toISOString() : new Date().toISOString(),
+        servers,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch free VPNGate servers';
+      res.status(502).json({ error: msg, servers: [] });
+    }
+  });
+
+  app.post('/api/warp/generate', async (req, res) => {
+    try {
+      const presetId = typeof req.body?.endpointPreset === 'string' ? req.body.endpointPreset : 'pk-4500';
+      const dnsMode = typeof req.body?.dnsMode === 'string' ? req.body.dnsMode : 'adblock';
+
+      const chosenPreset = WARP_PRESETS.find((p) => p.id === presetId) || WARP_PRESETS[0];
+      const [d1, d2] = getDnsPair(dnsMode);
+
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+      const pub = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+      const priv = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32).toString('base64');
+
+      const cfRes = await fetch('https://api.cloudflareclient.com/v0a2158/reg', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'okhttp/3.12.1',
+        },
+        body: JSON.stringify({
+          key: pub,
+          install_id: '',
+          fcm_token: '',
+          tos: new Date().toISOString(),
+          model: 'Android',
+          serial_number: '',
+          locale: 'en_US',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!cfRes.ok) {
+        throw new Error(`Cloudflare WARP API returned HTTP ${cfRes.status}`);
+      }
+
+      const data = (await cfRes.json()) as {
+        config?: {
+          interface?: { addresses?: { v4?: string; v6?: string } };
+          peers?: Array<{ public_key?: string; endpoint?: { v4?: string } }>;
+        };
+      };
+
+      const v4 = data?.config?.interface?.addresses?.v4 || '172.16.0.2';
+      const v6 = data?.config?.interface?.addresses?.v6 || 'fd00:10:8::2';
+      const peerPub = data?.config?.peers?.[0]?.public_key;
+
+      if (!peerPub) {
+        throw new Error('Cloudflare registration succeeded but peer public key was missing.');
+      }
+
+      const dnsString = `${d1}, ${d2}`;
+      const wgConfig = [
+        '[Interface]',
+        `PrivateKey = ${priv}`,
+        `Address = ${v4}/32, ${v6}/128`,
+        `DNS = ${dnsString}`,
+        'MTU = 1280',
+        '',
+        '[Peer]',
+        `PublicKey = ${peerPub}`,
+        'AllowedIPs = 0.0.0.0/0, ::/0',
+        `Endpoint = ${chosenPreset.endpoint}`,
+        'PersistentKeepalive = 25',
+      ].join('\n');
+
+      const qrDataUrl = await QRCode.toDataURL(wgConfig, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 320,
+        color: {
+          dark: '#0B0F19',
+          light: '#FFFFFF',
+        },
+      });
+
+      res.json({
+        profile: {
+          id: `warp-${Date.now()}`,
+          name: `WARP+ Clean (${chosenPreset.endpoint})`,
+          region: 'Free • Anti-Block',
+          countryCode: 'CF',
+          endpoint: chosenPreset.endpoint,
+          dns: dnsString,
+          ipv4: v4,
+          ipv6: v6,
+          config: wgConfig,
+        },
+        qrDataUrl,
+        allEndpoints: WARP_PRESETS,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to generate Cloudflare WARP config';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/qr', async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!text) {
+        res.status(400).json({ error: 'Config text is required' });
+        return;
+      }
+      if (text.length > 2600) {
+        res.status(400).json({
+          error: 'Config is too large for a single QR code (OpenVPN certificates exceed QR limit — download .ovpn file instead).',
+        });
+        return;
+      }
+      const qrDataUrl = await QRCode.toDataURL(text, {
+        errorCorrectionLevel: 'L',
+        margin: 2,
+        width: 320,
+        color: {
+          dark: '#0B0F19',
+          light: '#FFFFFF',
+        },
+      });
+      res.json({ qrDataUrl });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QR generation failed';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/stealth/script', (req, res) => {
+    const rawClient = typeof req.body?.clientName === 'string' ? req.body.clientName : 'pk-phone';
+    const clientName = rawClient.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 28) || 'pk-phone';
+
+    const rawPort = Number.parseInt(String(req.body?.port || '443'), 10);
+    const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 443;
+
+    const allowedSnis = [
+      'www.microsoft.com',
+      'www.cloudflare.com',
+      'www.bing.com',
+      'dl.google.com',
+      'aws.amazon.com',
+    ];
+    const reqSni = typeof req.body?.sni === 'string' ? req.body.sni.trim().toLowerCase() : 'www.microsoft.com';
+    const sni = allowedSnis.includes(reqSni)
+      ? reqSni
+      : /^[a-z0-9.-]+\.[a-z]{2,}$/.test(reqSni)
+        ? reqSni.slice(0, 64)
+        : 'www.microsoft.com';
+
+    const dnsMode = req.body?.dnsMode === 'cloudflare' ? 'cloudflare' : 'adblock';
+
+    const oneLiner = `git clone https://github.com/${GITHUB_REPO}.git myvpn && cd myvpn/server && sudo bash setup-stealth.sh ${clientName} ${port} ${sni} ${dnsMode}`;
+    const addDeviceCmd = `cd ~/myvpn/server && sudo bash setup-stealth.sh second-device ${port} ${sni} ${dnsMode}`;
+
+    res.json({
+      clientName,
+      port,
+      sni,
+      dnsMode,
+      dnsServers: getDnsPair(dnsMode).join(', '),
+      oneLiner,
+      addDeviceCmd,
+    });
+  });
+
+  app.get('/api/download/server-script/:name', (req, res) => {
+    const allowed: Record<string, string> = {
+      'setup-stealth.sh': path.join(__dirname, 'server', 'setup-stealth.sh'),
+      'setup.sh': path.join(__dirname, 'server', 'setup.sh'),
+      'add-client.sh': path.join(__dirname, 'server', 'add-client.sh'),
+      'setup-openvpn.sh': path.join(__dirname, 'server', 'setup-openvpn.sh'),
+    };
+    const target = allowed[req.params.name];
+    if (!target || !fs.existsSync(target)) {
+      res.status(404).json({ error: 'Script not found' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${req.params.name}"`);
+    res.send(fs.readFileSync(target, 'utf8'));
+  });
+
+  app.get('/api/releases/latest', async (_req, res) => {
+    const fallbackUrl = `https://github.com/${GITHUB_REPO}/releases`;
+    try {
+      const ghRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'MyVPN-Stealth-Suite',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+
+      if (!ghRes.ok) {
+        res.json({
+          repo: GITHUB_REPO,
+          hasRelease: false,
+          tagName: null,
+          publishedAt: null,
+          htmlUrl: fallbackUrl,
+          apkDownloadUrl: null,
+          apkName: null,
+          apkSizeMb: null,
+        });
+        return;
+      }
+
+      const rel = (await ghRes.json()) as {
+        tag_name?: string;
+        published_at?: string;
+        html_url?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+      };
+      const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
+
+      res.json({
+        repo: GITHUB_REPO,
+        hasRelease: true,
+        tagName: rel.tag_name || null,
+        publishedAt: rel.published_at || null,
+        htmlUrl: rel.html_url || fallbackUrl,
+        apkDownloadUrl: apk?.browser_download_url || null,
+        apkName: apk?.name || null,
+        apkSizeMb: apk?.size ? (apk.size / (1024 * 1024)).toFixed(1) : null,
+      });
+    } catch {
+      res.json({
+        repo: GITHUB_REPO,
+        hasRelease: false,
+        tagName: null,
+        publishedAt: null,
+        htmlUrl: fallbackUrl,
+        apkDownloadUrl: null,
+        apkName: null,
+        apkSizeMb: null,
+      });
+    }
+  });
+
+  const distPath = path.join(__dirname, 'dist');
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (isProd && fs.existsSync(distPath)) {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MyVPN Stealth Suite running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

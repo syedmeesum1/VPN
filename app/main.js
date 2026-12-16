@@ -190,11 +190,10 @@ ipcMain.handle('warp:register', async () => {
 
   const data = await res.json();
   const v4 = data?.config?.interface?.addresses?.v4 || '172.16.0.2';
+  const v6 = data?.config?.interface?.addresses?.v6 || 'fd00:10:8::2';
   const peer = data?.config?.peers?.[0];
   const peerPub = peer?.public_key;
-  const rawV4Endpoint = peer?.endpoint?.v4 || '';
-  const warpIp = rawV4Endpoint.includes(':') ? rawV4Endpoint.split(':')[0] : '162.159.192.8';
-  const endpoint = `${warpIp}:2408`;
+  const endpoint = '188.114.96.3:4500';
 
   if (!peerPub) {
     throw new Error('Cloudflare WARP response missing peer public key.');
@@ -203,26 +202,40 @@ ipcMain.handle('warp:register', async () => {
   const config = [
     '[Interface]',
     `PrivateKey = ${priv}`,
-    `Address = ${v4}/32`,
+    `Address = ${v4}/32, ${v6}/128`,
     'DNS = 1.1.1.1, 1.0.0.1',
     'MTU = 1280',
     '',
     '[Peer]',
     `PublicKey = ${peerPub}`,
-    'AllowedIPs = 0.0.0.0/0',
+    'AllowedIPs = 0.0.0.0/0, ::/0',
     `Endpoint = ${endpoint}`,
     'PersistentKeepalive = 25',
   ].join('\n');
 
   return {
     id: `warp-${Date.now()}`,
-    name: 'Cloudflare WARP',
-    region: 'Free • Auto',
+    name: 'Cloudflare WARP+ (Clean IP)',
+    region: 'Free • Anti-Block',
     config,
   };
 });
 
 ipcMain.handle('vpngate:fetch', async () => {
+  try {
+    const mirror = await fetch('https://ais-pre-dfmlbvfto3oqzpe7ktad6y-1033730977882.asia-southeast1.run.app/api/servers/vpngate', {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (mirror.ok) {
+      const d = await mirror.json();
+      if (Array.isArray(d?.servers) && d.servers.length > 0) {
+        return d.servers.slice(0, 14);
+      }
+    }
+  } catch {
+    // fallback to direct VPNGate
+  }
+
   const res = await fetch('https://www.vpngate.net/api/iphone/');
   if (!res.ok) {
     throw new Error(`VPNGate API failed (HTTP ${res.status})`);
@@ -232,6 +245,7 @@ ipcMain.handle('vpngate:fetch', async () => {
     .split(/\r?\n/)
     .filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
 
+  const tcp443Servers = [];
   const tcpServers = [];
   const otherServers = [];
 
@@ -253,25 +267,29 @@ ipcMain.handle('vpngate:fetch', async () => {
       continue;
     }
     if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
+    const isTcp = /^\s*proto\s+tcp/im.test(cfg);
+    const is443 = /^\s*remote\s+\S+\s+443\b/im.test(cfg);
 
     const item = {
       id: `vpngate-${ip.replace(/\./g, '-')}`,
       name: `${country} (${ip})`,
-      region: `${cc} • ${speedMbps} Mbps • ${ping}ms`,
+      region: `${cc} • ${isTcp ? (is443 ? 'TCP 443' : 'TCP') : 'UDP'} • ${speedMbps} Mbps • ${ping}ms`,
       countryCode: cc,
       config: cfg,
       username: '',
       password: '',
     };
 
-    if (/^\s*proto\s+tcp/im.test(cfg)) {
+    if (isTcp && is443) {
+      tcp443Servers.push(item);
+    } else if (isTcp) {
       tcpServers.push(item);
     } else {
       otherServers.push(item);
     }
   }
 
-  const list = [...tcpServers, ...otherServers].slice(0, 8);
+  const list = [...tcp443Servers, ...tcpServers, ...otherServers].slice(0, 14);
   if (list.length === 0) {
     throw new Error('No working VPNGate servers found right now. Try again.');
   }
@@ -583,15 +601,15 @@ ipcMain.handle('vpn:connect', async (_event, payload) => {
   }
 
   // If Cloudflare WARP endpoint didn't handshake (e.g. ISP blocks UDP 2408), try alternate ports/IPs.
-  const isWarp = /Endpoint\s*=\s*(engage\.cloudflareclient\.com|162\.159\.)/i.test(finalConfig);
+  const isWarp = /Endpoint\s*=\s*(engage\.cloudflareclient\.com|162\.159\.|188\.114\.)/i.test(finalConfig);
   if (isWarp) {
     const fallbacks = [
-      '162.159.192.8:4500',
-      '162.159.192.8:500',
-      '162.159.193.10:2408',
-      '162.159.193.10:4500',
-      '162.159.195.1:1701',
+      '188.114.96.3:4500',
+      '188.114.97.3:500',
       '162.159.192.1:854',
+      '162.159.192.8:4500',
+      '162.159.193.10:2408',
+      '162.159.195.1:1701',
     ];
     for (const ep of fallbacks) {
       const altConfig = finalConfig.replace(/^(Endpoint\s*=\s*).*$/im, `$1${ep}`);

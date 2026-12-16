@@ -3,6 +3,7 @@ package com.example.myvpn;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.ConnectivityManager;
@@ -12,6 +13,7 @@ import android.net.TrafficStats;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
 import com.facebook.react.bridge.ActivityEventListener;
@@ -46,11 +48,13 @@ import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -147,19 +151,62 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 if (pkg != null && !pkg.trim().isEmpty()) excluded.add(pkg.trim());
             }
         }
-        Activity activity = getCurrentActivity();
-        if (activity == null) {
-            promise.reject("NO_ACTIVITY", "App activity not ready");
-            return;
-        }
-        Intent prepare = VpnService.prepare(activity);
+        Intent prepare = VpnService.prepare(getReactApplicationContext());
         if (prepare != null) {
+            Activity activity = getCurrentActivity();
+            if (activity == null) {
+                promise.reject("NO_ACTIVITY", "Open MyVPN once to grant VPN permission");
+                return;
+            }
             pendingConfig = cfg;
             pendingExcluded = excluded;
             pendingPromise = promise;
             activity.startActivityForResult(prepare, REQ_VPN);
         } else {
             startTunnel(cfg, excluded, promise);
+        }
+    }
+
+    @ReactMethod
+    public void isBatteryOptimized(Promise promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                ReactApplicationContext ctx = getReactApplicationContext();
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+                promise.resolve(!ignoring);
+                return;
+            }
+        } catch (Exception ignored) {}
+        promise.resolve(false);
+    }
+
+    @ReactMethod
+    public void requestBatteryExemption(Promise promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                ReactApplicationContext ctx = getReactApplicationContext();
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(ctx.getPackageName())) {
+                    Intent intent = new Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + ctx.getPackageName())
+                    );
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                }
+            }
+            promise.resolve(true);
+        } catch (Exception e) {
+            try {
+                ReactApplicationContext ctx = getReactApplicationContext();
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                promise.resolve(true);
+            } catch (Exception e2) {
+                promise.resolve(false);
+            }
         }
     }
 
@@ -198,6 +245,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     public void disconnect(Promise promise) {
         new Thread(() -> {
             try {
+                VpnKeepAliveService.stop(getReactApplicationContext());
                 try {
                     getBackend().setState(tunnel, Tunnel.State.DOWN, null);
                 } catch (Exception ignored) {}
@@ -246,14 +294,41 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     private boolean isSystemVpnActive() {
-        ConnectivityManager cm = (ConnectivityManager) getReactApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm == null) return false;
-        for (Network net : cm.getAllNetworks()) {
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                return true;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getReactApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Network active = cm.getActiveNetwork();
+                    if (active != null) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return true;
+                        }
+                    }
+                }
+                for (Network net : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
             }
-        }
+        } catch (Exception ignored) {}
+
+        // Fallback kernel interface check: reliable even when app is backgrounded on Android 12-15
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                if (ni != null && ni.isUp()) {
+                    String name = ni.getName();
+                    if (name != null && (name.startsWith("tun") || name.startsWith("wg") || name.startsWith("ppp"))) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
         return false;
     }
 
@@ -305,27 +380,31 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
                 JSONObject json = new JSONObject(sb.toString());
                 JSONObject cfgObj = json.getJSONObject("config");
-                String v4 = cfgObj.getJSONObject("interface").getJSONObject("addresses").optString("v4", "172.16.0.2");
+                JSONObject addrObj = cfgObj.getJSONObject("interface").getJSONObject("addresses");
+                String v4 = addrObj.optString("v4", "172.16.0.2");
+                String v6 = addrObj.optString("v6", "");
                 JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
                 String peerPub = peer.getString("public_key");
-                String rawV4 = peer.getJSONObject("endpoint").optString("v4", "162.159.192.8:0");
-                String warpIp = rawV4.contains(":") ? rawV4.split(":")[0] : "162.159.192.8";
 
+                String addrLine = v4 + "/32" + (!v6.isEmpty() ? ", " + v6 + "/128" : "");
+                String allowedLine = !v6.isEmpty() ? "0.0.0.0/0, ::/0" : "0.0.0.0/0";
+                // Default to clean Cloudflare IP on UDP 4500 (IPSec NAT-T port, much less throttled than 2408 in Pakistan)
                 String wgConf = "[Interface]\n"
                     + "PrivateKey = " + priv + "\n"
-                    + "Address = " + v4 + "/32\n"
+                    + "Address = " + addrLine + "\n"
                     + "DNS = 1.1.1.1, 1.0.0.1\n"
                     + "MTU = 1280\n\n"
                     + "[Peer]\n"
                     + "PublicKey = " + peerPub + "\n"
-                    + "AllowedIPs = 0.0.0.0/0\n"
-                    + "Endpoint = " + warpIp + ":2408\n"
+                    + "AllowedIPs = " + allowedLine + "\n"
+                    + "Endpoint = 188.114.96.3:4500\n"
                     + "PersistentKeepalive = 25";
 
                 WritableMap res = Arguments.createMap();
                 res.putString("id", "warp-" + System.currentTimeMillis());
-                res.putString("name", "Cloudflare WARP");
-                res.putString("region", "Free • Auto");
+                res.putString("name", "Cloudflare WARP+ (Clean IP)");
+                res.putString("region", "Free • Anti-Block");
+                res.putString("countryCode", "CF");
                 res.putString("config", wgConf);
                 promise.resolve(res);
             } catch (Exception e) {
@@ -436,8 +515,24 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     private String ensureOvpnDns(String cfg) {
-        if (cfg.toLowerCase().contains("dhcp-option dns")) return cfg;
-        return cfg + "\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n";
+        StringBuilder sb = new StringBuilder();
+        boolean hasDns = false;
+        boolean hasKeepalive = false;
+        for (String line : cfg.split("\\r?\\n")) {
+            String trimmed = line.trim().toLowerCase();
+            // Strip Windows-only block-ipv6 directive so Android OpenVPN parser never aborts
+            if (trimmed.equals("block-ipv6")) continue;
+            if (trimmed.startsWith("dhcp-option dns")) hasDns = true;
+            if (trimmed.startsWith("keepalive ") || trimmed.startsWith("ping ")) hasKeepalive = true;
+            sb.append(line).append("\n");
+        }
+        if (!hasDns) {
+            sb.append("dhcp-option DNS 1.1.1.1\ndhcp-option DNS 1.0.0.1\n");
+        }
+        if (!hasKeepalive) {
+            sb.append("keepalive 10 60\n");
+        }
+        return sb.toString();
     }
 
     private boolean isTcpReachable(String cfg) {
@@ -695,22 +790,53 @@ public class VpnModule extends ReactContextBaseJavaModule {
     // answers for blocked sites (and leaks which sites you visit). Force encrypted-tunnel DNS.
     private String ensureWgDns(String cfg) {
         if (cfg.matches("(?ims).*^\\s*DNS\\s*=.*")) return cfg;
-        return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = 1.1.1.1, 8.8.8.8");
+        return cfg.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = 1.1.1.1, 1.0.0.1");
+    }
+
+    // Only route ::/0 into WireGuard when the tunnel interface actually has an IPv6 address
+    // (such as WARP's real 2606:4700:: IPv6 or a dual-stack VPS); never invent fake IPv6 on
+    // IPv4-only servers, otherwise YouTube's IPv6 requests hang or drop.
+    private String ensureWgIpv6Shield(String cfg) {
+        String out = cfg;
+        java.util.regex.Matcher addrM = java.util.regex.Pattern
+            .compile("(?im)^(\\s*Address\\s*=\\s*)([^\\n]+)$")
+            .matcher(out);
+        boolean hasInterfaceV6 = addrM.find() && addrM.group(2).contains(":");
+        if (hasInterfaceV6) {
+            java.util.regex.Matcher allowM = java.util.regex.Pattern
+                .compile("(?im)^(\\s*AllowedIPs\\s*=\\s*)([^\\n]+)$")
+                .matcher(out);
+            if (allowM.find() && !allowM.group(2).contains(":")) {
+                out = out.replaceFirst("(?im)^(\\s*AllowedIPs\\s*=\\s*)([^\\n]+)$", "$1$2, ::/0");
+            }
+        }
+        return out;
+    }
+
+    private boolean waitWgTraffic(long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                if (getBackend().getStatistics(tunnel).totalRx() > 0) {
+                    return true;
+                }
+            } catch (Exception ignored) {}
+            Thread.sleep(350);
+        }
+        return false;
     }
 
     private String[] computeOvpnAllowedApps(List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return new String[0];
         ReactApplicationContext ctx = getReactApplicationContext();
         PackageManager pm = ctx.getPackageManager();
-        Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
-        mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> infos = pm.queryIntentActivities(mainIntent, 0);
+        List<ApplicationInfo> apps = pm.getInstalledApplications(0);
         Set<String> exSet = new HashSet<>(excluded);
         List<String> allowed = new ArrayList<>();
         String selfPkg = ctx.getPackageName();
-        for (ResolveInfo ri : infos) {
-            String pkg = ri.activityInfo.packageName;
-            if (pkg != null && !pkg.equals(selfPkg) && !exSet.contains(pkg) && !allowed.contains(pkg)) {
+        for (ApplicationInfo ai : apps) {
+            String pkg = ai.packageName;
+            if (pkg != null && !pkg.equals(selfPkg) && !exSet.contains(pkg)) {
                 allowed.add(pkg);
             }
         }
@@ -720,13 +846,16 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private void startTunnel(String cfg, List<String> excluded, Promise promise) {
         new Thread(() -> {
             try {
+                ReactApplicationContext ctx = getReactApplicationContext();
                 if (isOpenVpnConfig(cfg)) {
                     try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                    stopWgTcpBridge();
                     if (!isTcpReachable(cfg)) {
                         promise.reject("UNREACHABLE", "Server unreachable — trying next server.");
                         return;
                     }
-                    ReactApplicationContext ctx = getReactApplicationContext();
+                    // Start foreground keep-alive immediately so Android never kills the VPN when opening YouTube
+                    VpnKeepAliveService.start(ctx, "OpenVPN");
                     ovpnMode = true;
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
@@ -734,7 +863,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     String[] allowedApps = computeOvpnAllowedApps(excluded);
                     OpenVPNService.Companion.startService(ctx, ovpnCfg, null, allowedApps);
 
-                    long deadline = System.currentTimeMillis() + 10000L;
+                    long deadline = System.currentTimeMillis() + 12000L;
                     while (System.currentTimeMillis() < deadline) {
                         if (isSystemVpnActive()) {
                             promise.resolve(true);
@@ -743,6 +872,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                         Thread.sleep(400);
                     }
                     OpenVPNService.Companion.stopService(ctx);
+                    VpnKeepAliveService.stop(ctx);
                     ovpnMode = false;
                     String diag = readOvpnDiagLog();
                     promise.reject("OVPN", diag.isEmpty()
@@ -751,7 +881,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     return;
                 }
 
-                ovpnMode = false;
+                if (ovpnMode) {
+                    try { OpenVPNService.Companion.stopService(ctx); } catch (Exception ignored) {}
+                    ovpnMode = false;
+                }
                 stopWgTcpBridge();
                 String finalCfg = ensureWgDns(ensureWgMtu(injectWgExcludedApps(cfg, excluded)));
                 BridgeTarget bt = parseBridgeTarget(finalCfg);
@@ -762,32 +895,56 @@ public class VpnModule extends ReactContextBaseJavaModule {
                         .replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1127.0.0.1:" + lPort)
                         .replaceAll("(?im)^(AllowedIPs\\s*=\\s*).*$", "$1" + allowed);
                 }
+                finalCfg = ensureWgIpv6Shield(finalCfg);
+
+                // Elevate app process to Foreground Service with WakeLock + WifiLock before starting tunnel
+                VpnKeepAliveService.start(ctx, bt != null && bt.tls ? "Stealth TLS 443" : "WireGuard");
+
                 Config config = Config.parse(new ByteArrayInputStream(finalCfg.getBytes(StandardCharsets.UTF_8)));
                 getBackend().setState(tunnel, Tunnel.State.UP, config);
 
-                // Verify WireGuard actually receives handshake/traffic so dead tunnels don't kill internet.
-                // Mobile data can take several seconds for the first handshake, so allow 8s.
-                long deadline = System.currentTimeMillis() + 8000L;
-                boolean gotRx = false;
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        if (getBackend().getStatistics(tunnel).totalRx() > 0) {
+                boolean gotRx = waitWgTraffic(6500L);
+                boolean isWarp = bt == null && (
+                    finalCfg.contains("162.159.") ||
+                    finalCfg.contains("188.114.") ||
+                    finalCfg.toLowerCase().contains("cloudflareclient.com")
+                );
+
+                // Auto-rotate Cloudflare WARP clean IPs & ports if Pakistani ISP blocks the first UDP port
+                if (!gotRx && isWarp) {
+                    String[] warpFallbacks = new String[]{
+                        "188.114.96.3:4500",
+                        "188.114.97.3:500",
+                        "162.159.192.1:854",
+                        "162.159.193.10:2408",
+                        "162.159.195.1:1701",
+                        "188.114.98.0:4500"
+                    };
+                    for (String ep : warpFallbacks) {
+                        if (finalCfg.contains("Endpoint = " + ep)) continue;
+                        try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                        String altCfg = finalCfg.replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1" + ep);
+                        Config altParsed = Config.parse(new ByteArrayInputStream(altCfg.getBytes(StandardCharsets.UTF_8)));
+                        getBackend().setState(tunnel, Tunnel.State.UP, altParsed);
+                        if (waitWgTraffic(4000L)) {
                             gotRx = true;
                             break;
                         }
-                    } catch (Exception ignored) {}
-                    Thread.sleep(400);
+                    }
                 }
+
                 if (!gotRx) {
                     try { getBackend().setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                     stopWgTcpBridge();
+                    VpnKeepAliveService.stop(ctx);
                     promise.reject("WG_BLOCKED", bt != null && bt.tls
                         ? "Stealth server se handshake nahi hua. VPS pe 'systemctl status wg-tls-bridge' check karein."
-                        : "WireGuard handshake failed (ISP UDP block). Apne VPS pe setup-stealth.sh chala kar Stealth server add karein.");
+                        : "WireGuard UDP handshake blocked by ISP. Free OpenVPN TCP-443 server select karein ya Stealth TLS-443 use karein.");
                     return;
                 }
                 promise.resolve(true);
             } catch (Exception e) {
+                VpnKeepAliveService.stop(getReactApplicationContext());
                 promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
             }
         }).start();

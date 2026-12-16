@@ -13,10 +13,17 @@ set -euo pipefail
 
 CLIENT=${1:-phone-stealth}
 TLS_PORT=${2:-443}
-SNI=${3:-www.bing.com}
+SNI=${3:-www.microsoft.com}
+DNS_MODE=${4:-cloudflare}
 WG_PORT=51820
 DIR=/etc/myvpn-stealth
 HERE="$(dirname "$(readlink -f "$0")")"
+
+if [ "$DNS_MODE" = "adblock" ]; then
+  TUNNEL_DNS="94.140.14.14, 94.140.15.15"
+else
+  TUNNEL_DNS="1.1.1.1, 1.0.0.1"
+fi
 
 if [ "$(id -u)" -ne 0 ]; then echo "Run as root: sudo bash $0"; exit 1; fi
 
@@ -33,6 +40,13 @@ apt-get update -qq
 apt-get install -y -qq openssl qrencode curl >/dev/null
 command -v node >/dev/null || apt-get install -y -qq nodejs >/dev/null
 NODE_BIN=$(command -v node)
+
+# Enable TCP BBR congestion control for faster Telegram media & streaming over TLS-443
+cat > /etc/sysctl.d/99-myvpn-bbr.conf <<EOF
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+sysctl --system >/dev/null 2>&1 || true
 
 if ss -ltnp 2>/dev/null | grep -q ":${TLS_PORT} " && ! ss -ltnp | grep ":${TLS_PORT} " | grep -q node; then
   echo "!! Port ${TLS_PORT} is already used by another program:"
@@ -157,7 +171,7 @@ fi
 ENDPOINT=$(curl -s -4 --max-time 8 https://ifconfig.me || hostname -I | awk '{print $1}')
 OUT="/etc/wireguard/clients/${CLIENT}-stealth.conf"
 sed -e "s|^Endpoint *=.*|Endpoint = 127.0.0.1:${WG_PORT}|" \
-    -e "s|^DNS *=.*|DNS = 1.1.1.1, 8.8.8.8|" \
+    -e "s|^DNS *=.*|DNS = ${TUNNEL_DNS}|" \
     "/etc/wireguard/clients/${CLIENT}.conf" > "$OUT"
 sed -i "1i # wg-tls: ${ENDPOINT}:${TLS_PORT} sni=${SNI} key=${SECRET} pin=${PIN}" "$OUT"
 
