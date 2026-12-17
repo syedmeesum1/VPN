@@ -35,6 +35,7 @@ const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
 const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
 const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
 const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
+const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
 
 const COLORS = {
   bg: '#090D16',
@@ -52,9 +53,9 @@ const COLORS = {
 };
 
 const MODE_OPTIONS = [
-  { id: 'smart', label: '⚡ Smart Auto', hint: 'Auto-verifies YouTube & switches protocol if ISP blocks UDP' },
-  { id: 'stealth', label: '🛡 Stealth 443', hint: 'HTTPS TCP Port 443 tunnel — bypasses strict Wi-Fi & SIM firewalls' },
-  { id: 'warp', label: '🚀 WARP+ Fast', hint: 'Cloudflare Dual-Stack MTU 1280 for fast HD YouTube & Telegram' },
+  { id: 'smart', label: '⚡ Smart Auto', hint: 'Stealth HTTPS TCP-443 first — works on PTCL, SIM & all Wi-Fi networks' },
+  { id: 'stealth', label: '🛡 Stealth 443', hint: 'Encrypted TCP Port 443 for Telegram, WhatsApp, Social & 18+ sites' },
+  { id: 'warp', label: '🚀 WARP+ Fast', hint: 'Cloudflare Dual-Stack MTU 1280 (auto-switches to TCP-443 if UDP blocked)' },
 ];
 
 function isWarpProfileConfig(config) {
@@ -87,8 +88,7 @@ function applyDnsToConfig(config, dnsMode) {
   }
   const pair = dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '8.8.8.8'];
   if (isOpenVpn(config)) {
-    // Volunteer OpenVPN servers work fastest and most reliably with universal 1.1.1.1 & 8.8.8.8
-    const ovpnPair = ['1.1.1.1', '8.8.8.8'];
+    const ovpnPair = dnsMode === 'adblock' ? ['94.140.14.14', '1.1.1.1'] : ['1.1.1.1', '8.8.8.8'];
     const cleaned = (config || '')
       .split('\n')
       .filter((l) => !/^\s*dhcp-option\s+dns\b/i.test(l))
@@ -214,7 +214,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [dnsMode, setDnsMode] = useState('cloudflare');
-  const [substatus, setSubstatus] = useState('Ready • YouTube, Telegram & All Websites');
+  const [substatus, setSubstatus] = useState('Ready • YouTube, WhatsApp, Telegram, Social & 18+ Sites');
 
   const [elapsedMs, setElapsedMs] = useState(0);
   const [rxSpeed, setRxSpeed] = useState(0);
@@ -298,6 +298,34 @@ export default function App() {
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
         if (ex) setExcludedApps(JSON.parse(ex));
 
+        const migratedV33 = await AsyncStorage.getItem(TCP443_MIGRATION_KEY);
+        if (!migratedV33) {
+          // One-time migration from v1.0.32: clear any stuck 92-byte PTCL WARP UDP tunnel and promote Stealth TCP-443
+          try {
+            if (VpnModule) await VpnModule.disconnect();
+          } catch {
+            // ignore
+          }
+          try {
+            const vg = await fetchVpnGateServers();
+            const customOnly = loaded.filter(
+              (p) => !String(p.id).startsWith('vpngate-') && !String(p.id).startsWith('warp-') && !isWarpProfileConfig(p.config)
+            );
+            const existingWarp = loaded.filter(
+              (p) => String(p.id).startsWith('warp-') || isWarpProfileConfig(p.config)
+            );
+            const nextList = [...customOnly, ...vg, ...existingWarp];
+            if (nextList.length > 0) {
+              loaded = nextList;
+              loadedSel = (vg[0] || nextList[0]).id;
+              await persistProfiles(loaded, loadedSel);
+            }
+          } catch {
+            // ignore offline on first boot
+          }
+          await AsyncStorage.setItem(TCP443_MIGRATION_KEY, '1');
+        }
+
         let isUp = false;
         if (VpnModule) {
           const st = await VpnModule.status();
@@ -306,25 +334,25 @@ export default function App() {
             setConnected(true);
             shouldBeConnectedRef.current = true;
             connectedAtRef.current = Date.now();
-            setSubstatus('Protected • Active across YouTube & all apps');
+            setSubstatus('Protected • Active across YouTube, Social & all apps');
           }
         }
 
         if (!isUp && loaded.length === 0) {
           let seeded = [];
           try {
+            const vg = await fetchVpnGateServers();
+            seeded = [...vg];
+          } catch {
+            // ignore offline on startup
+          }
+          try {
             if (VpnModule?.registerWarp) {
               const warp = await VpnModule.registerWarp();
               if (warp?.config) seeded.push(warp);
             }
           } catch {
-            // fallback to VPNGate
-          }
-          try {
-            const vg = await fetchVpnGateServers();
-            seeded = [...seeded, ...vg];
-          } catch {
-            // ignore offline on startup
+            // ignore if WARP reg blocked
           }
           if (seeded.length > 0) {
             await persistProfiles(seeded, seeded[0].id);
@@ -332,7 +360,12 @@ export default function App() {
         }
 
         if (isUp) {
-          runLiveDiagnostics();
+          const dRes = await runLiveDiagnostics();
+          // Self-heal dead/zombie startup tunnels (e.g. 92-byte DPI-blocked session) automatically
+          if (dRes && !dRes.youtubeOk && !dRes.webOk && !busyRef.current) {
+            setSubstatus('ISP blocked previous UDP session — switching to Stealth TCP-443...');
+            connectWithEngine(null, 'smart');
+          }
         } else {
           refreshPublicIp();
         }
@@ -470,13 +503,13 @@ export default function App() {
   async function runLiveDiagnostics() {
     if (!VpnModule?.runDiagnostics) {
       refreshPublicIp();
-      return;
+      return null;
     }
     setDiagRunning(true);
     try {
       const res = await VpnModule.runDiagnostics();
       if (res) {
-        setDiag({
+        const nextDiag = {
           checked: true,
           youtubeOk: Boolean(res.youtubeOk),
           youtubeMs: typeof res.youtubeMs === 'number' ? res.youtubeMs : -1,
@@ -486,7 +519,8 @@ export default function App() {
           webMs: typeof res.webMs === 'number' ? res.webMs : -1,
           ip: res.ip || '',
           countryCode: res.countryCode || '',
-        });
+        };
+        setDiag(nextDiag);
         if (res.ip) {
           const cc = (res.countryCode || '').toUpperCase();
           const warpTag = res.warp === 'on' || res.warp === 'plus' ? ' • WARP+' : '';
@@ -494,29 +528,37 @@ export default function App() {
         } else {
           refreshPublicIp();
         }
+        return nextDiag;
       }
     } catch {
       refreshPublicIp();
     } finally {
       setDiagRunning(false);
     }
+    return null;
   }
 
   async function refreshPublicIp() {
-    try {
-      const traceRes = await fetch('https://1.1.1.1/cdn-cgi/trace');
-      if (traceRes.ok) {
-        const txt = await traceRes.text();
-        const ipM = txt.match(/^ip=(.+)$/m);
-        const locM = txt.match(/^loc=(.+)$/m);
-        if (ipM?.[1]) {
-          const cc = (locM?.[1] || '').trim().toUpperCase();
-          setIpText(`${countryFlag(cc)} ${cc || 'Online'} • ${ipM[1].trim()}`);
-          return;
+    const traceEndpoints = [
+      'https://www.cloudflare.com/cdn-cgi/trace',
+      'https://1.1.1.1/cdn-cgi/trace',
+    ];
+    for (const ep of traceEndpoints) {
+      try {
+        const traceRes = await fetch(ep);
+        if (traceRes.ok) {
+          const txt = await traceRes.text();
+          const ipM = txt.match(/^ip=(.+)$/m);
+          const locM = txt.match(/^loc=(.+)$/m);
+          if (ipM?.[1]) {
+            const cc = (locM?.[1] || '').trim().toUpperCase();
+            setIpText(`${countryFlag(cc)} ${cc || 'Online'} • ${ipM[1].trim()}`);
+            return;
+          }
         }
+      } catch {
+        // try next endpoint
       }
-    } catch {
-      // fallback to ipwho.is
     }
     try {
       const res = await fetch('https://ipwho.is/');
@@ -538,7 +580,7 @@ export default function App() {
       });
       if (res.ok) rel = await res.json();
     } catch {
-      // fallback to Singapore mirror below
+      // fallback below
     }
     if (!rel) {
       try {
@@ -552,6 +594,27 @@ export default function App() {
               assets: [{ name: mData.apkName || 'MyVPN.apk', browser_download_url: dlUrl }],
             };
           }
+        }
+      } catch {
+        // fallback to direct GitHub release redirect below
+      }
+    }
+    if (!rel) {
+      try {
+        const htmlRes = await fetch(`https://github.com/${GITHUB_REPO}/releases/latest`);
+        const finalUrl = htmlRes?.url || '';
+        const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/);
+        if (tagMatch?.[1]) {
+          const tag = decodeURIComponent(tagMatch[1]);
+          rel = {
+            tag_name: tag,
+            assets: [
+              {
+                name: 'MyVPN.apk',
+                browser_download_url: `https://github.com/${GITHUB_REPO}/releases/download/${tag}/MyVPN.apk`,
+              },
+            ],
+          };
         }
       } catch {
         // ignore offline
@@ -664,54 +727,71 @@ export default function App() {
     return { warpItem, nextList };
   }
 
-  async function buildCandidateChain(mode, preferredTarget, listRef) {
+  async function buildCandidateChain(mode, explicitTarget, currentActive, listRef) {
     let current = [...listRef];
     if (mode === 'warp') {
       try {
         const { warpItem, nextList } = await ensureWarpProfile(current);
         current = nextList;
-        const tcpBackups = current.filter((p) => isStealth443Profile(p)).slice(0, 3);
-        return { candidates: [warpItem, ...tcpBackups], updatedList: current };
+        let tcpBackups = current.filter((p) => isStealth443Profile(p));
+        if (tcpBackups.length === 0) {
+          try {
+            const vg = await fetchVpnGateServers();
+            current = [...current, ...vg];
+            tcpBackups = vg.filter((p) => isStealth443Profile(p));
+          } catch {
+            // ignore
+          }
+        }
+        return { candidates: [warpItem, ...tcpBackups.slice(0, 5)], updatedList: current };
       } catch {
-        // fallback below
+        // fallback to Stealth TCP-443 below
       }
     }
 
-    if (mode === 'stealth') {
-      let stealthList = current.filter((p) => isStealth443Profile(p));
-      if (stealthList.length === 0) {
-        setSubstatus('Fetching Stealth TCP-443 servers...');
+    let stealthList = current.filter((p) => isStealth443Profile(p));
+    if (stealthList.length === 0) {
+      setSubstatus('Fetching Stealth HTTPS TCP-443 servers...');
+      try {
         const vg = await fetchVpnGateServers();
         const nonVg = current.filter((p) => !String(p.id).startsWith('vpngate-'));
         current = [...nonVg, ...vg];
         stealthList = current.filter((p) => isStealth443Profile(p));
+      } catch {
+        // ignore
       }
-      if (preferredTarget && isStealth443Profile(preferredTarget)) {
-        stealthList = [preferredTarget, ...stealthList.filter((p) => p.id !== preferredTarget.id)];
-      }
-      return { candidates: stealthList.slice(0, 6), updatedList: current };
     }
 
-    // 'smart' mode: respect user's selected server first, then race WARP+ Dual-Stack & Stealth TCP-443 backups
-    if (current.length === 0) {
-      try {
-        const { nextList } = await ensureWarpProfile([]);
-        current = nextList;
-      } catch {
-        // ignore
+    if (mode === 'stealth') {
+      const chosen = explicitTarget || currentActive;
+      if (chosen && isStealth443Profile(chosen)) {
+        stealthList = [chosen, ...stealthList.filter((p) => p.id !== chosen.id)];
       }
-      try {
-        const vg = await fetchVpnGateServers();
-        current = [...current, ...vg];
-      } catch {
-        // ignore
-      }
+      return { candidates: stealthList.slice(0, 7), updatedList: current };
     }
-    const first = preferredTarget || current[0];
-    const restWarp = current.filter((p) => p.id !== first?.id && isWarpProfileConfig(p.config));
-    const restStealth = current.filter((p) => p.id !== first?.id && isStealth443Profile(p)).slice(0, 5);
-    const chain = [...(first ? [first] : []), ...restWarp, ...restStealth];
-    return { candidates: chain, updatedList: current };
+
+    // 'smart' mode:
+    // - If user explicitly tapped a specific server in Locations, test it first, then Stealth TCP-443 relays.
+    // - On 1-tap QUICK CONNECT, prioritize Stealth TCP-443 FIRST (bypasses PTCL & all Pakistani ISP UDP blocks in ~4s!),
+    //   followed by WARP+ Dual-Stack backup.
+    const ordered = [];
+    const pushUnique = (item) => {
+      if (item && !ordered.some((x) => x.id === item.id)) {
+        ordered.push(item);
+      }
+    };
+
+    if (explicitTarget) {
+      pushUnique(explicitTarget);
+    } else if (currentActive && !isWarpProfileConfig(currentActive.config)) {
+      pushUnique(currentActive);
+    }
+
+    stealthList.slice(0, 6).forEach(pushUnique);
+    current.filter((p) => isWarpProfileConfig(p.config)).forEach(pushUnique);
+    current.slice(0, 4).forEach(pushUnique);
+
+    return { candidates: ordered, updatedList: current };
   }
 
   async function connectWithEngine(targetOverride = null, modeOverride = null) {
@@ -736,7 +816,8 @@ export default function App() {
       shouldBeConnectedRef.current = true;
       const { candidates, updatedList } = await buildCandidateChain(
         effectiveMode,
-        targetOverride || activeProfile,
+        targetOverride,
+        activeProfile,
         profiles
       );
       let currentProfiles = updatedList;
@@ -840,7 +921,7 @@ export default function App() {
       setTotalRx(0);
       setTotalTx(0);
       setDiag((prev) => ({ ...prev, checked: false }));
-      setSubstatus('Ready • YouTube, Telegram & All Websites');
+      setSubstatus('Ready • YouTube, WhatsApp, Telegram, Social & 18+ Sites');
       refreshPublicIp();
     } catch (err) {
       Alert.alert('VPN Error', err?.message || String(err));
@@ -909,26 +990,26 @@ export default function App() {
     setLoadingFree(true);
     try {
       const customOnly = profiles.filter(
-        (p) => !String(p.id).startsWith('vpngate-') && !String(p.id).startsWith('warp-')
+        (p) => !String(p.id).startsWith('vpngate-') && !String(p.id).startsWith('warp-') && !isWarpProfileConfig(p.config)
       );
-      let fresh = [];
+      const vgList = await fetchVpnGateServers();
+      let freshWarp = [];
       try {
         if (VpnModule?.registerWarp) {
           const w = await VpnModule.registerWarp();
-          if (w?.config) fresh.push(w);
+          if (w?.config) freshWarp.push(w);
         }
       } catch {
         // ignore if WARP reg blocked on current ISP
       }
-      const vgList = await fetchVpnGateServers();
-      const merged = [...fresh, ...customOnly, ...vgList];
+      const merged = [...customOnly, ...vgList, ...freshWarp];
       if (merged.length > 0) {
         await persistProfiles(merged, merged[0].id);
         if (shouldConnect) {
           setTab('connect');
           await connectWithEngine(merged[0], connMode);
         } else {
-          Alert.alert('Servers Updated', `Loaded ${merged.length} verified Dual-Stack & TCP-443 servers.`);
+          Alert.alert('Servers Updated', `Loaded ${merged.length} verified Stealth TCP-443 & WARP+ servers.`);
         }
       }
     } catch (err) {
@@ -1242,7 +1323,7 @@ export default function App() {
 
             <View style={styles.healthRow}>
               <View style={styles.healthItem}>
-                <Text style={styles.healthTitle}>YouTube HD</Text>
+                <Text style={styles.healthTitle}>YouTube &amp; Social</Text>
                 <Text
                   style={[
                     styles.healthVal,
@@ -1259,7 +1340,7 @@ export default function App() {
                     ? '...'
                     : diag.checked
                       ? diag.youtubeOk ? `✓ ${diag.youtubeMs}ms` : '✕ Blocked'
-                      : connected ? 'Tap Verify' : 'Standby'}
+                      : connected ? 'Tap Verify' : 'YT • FB • IG • WA'}
                 </Text>
               </View>
 
@@ -1283,14 +1364,14 @@ export default function App() {
                     ? '...'
                     : diag.checked
                       ? diag.telegramOk ? `✓ ${diag.telegramMs}ms` : '✕ ISP Block'
-                      : connected ? 'Tap Verify' : 'Needs VPN'}
+                      : connected ? 'Tap Verify' : 'Calls & Media'}
                 </Text>
               </View>
 
               <View style={styles.healthSep} />
 
               <View style={styles.healthItem}>
-                <Text style={styles.healthTitle}>18+ &amp; Web</Text>
+                <Text style={styles.healthTitle}>18+ &amp; All Sites</Text>
                 <Text
                   style={[
                     styles.healthVal,
@@ -1307,7 +1388,7 @@ export default function App() {
                     ? '...'
                     : diag.checked
                       ? diag.webOk ? `✓ ${diag.webMs}ms` : '✕ Offline'
-                      : connected ? 'Tap Verify' : 'Standby'}
+                      : connected ? 'Tap Verify' : 'Unfiltered DNS'}
                 </Text>
               </View>
             </View>

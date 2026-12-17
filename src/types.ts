@@ -51,4 +51,5 @@ export interface ReleaseInfoResponse {
   apkDownloadUrl: string | null;
   apkName: string | null;
   apkSizeMb: string | null;
+  apkQrDataUrl?: string | null;
 }

@@ -445,60 +445,90 @@ async function startServer() {
 
   app.get('/api/releases/latest', async (_req, res) => {
     const fallbackUrl = `https://github.com/${GITHUB_REPO}/releases`;
+    let tagName: string | null = null;
+    let publishedAt: string | null = null;
+    let htmlUrl = fallbackUrl;
+    let apkDownloadUrl: string | null = null;
+    let apkName: string | null = null;
+    let apkSizeMb: string | null = null;
+
     try {
       const ghRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
         headers: {
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'MyVPN-Stealth-Suite',
+          'User-Agent': 'MyVPN-Android-Mobile',
         },
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(6000),
       });
 
-      if (!ghRes.ok) {
-        res.json({
-          repo: GITHUB_REPO,
-          hasRelease: false,
-          tagName: null,
-          publishedAt: null,
-          htmlUrl: fallbackUrl,
-          apkDownloadUrl: null,
-          apkName: null,
-          apkSizeMb: null,
-        });
-        return;
+      if (ghRes.ok) {
+        const rel = (await ghRes.json()) as {
+          tag_name?: string;
+          published_at?: string;
+          html_url?: string;
+          assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+        };
+        const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
+        tagName = rel.tag_name || null;
+        publishedAt = rel.published_at || null;
+        htmlUrl = rel.html_url || fallbackUrl;
+        apkDownloadUrl = apk?.browser_download_url || null;
+        apkName = apk?.name || null;
+        apkSizeMb = apk?.size ? (apk.size / (1024 * 1024)).toFixed(1) : null;
       }
+    } catch {
+      // fall through to zero-rate-limit HTML redirect resolver below
+    }
 
-      const rel = (await ghRes.json()) as {
-        tag_name?: string;
-        published_at?: string;
-        html_url?: string;
-        assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
-      };
-      const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
+    // Rate-limit-proof fallback: resolve https://github.com/<repo>/releases/latest 302 Location header
+    if (!tagName || !apkDownloadUrl) {
+      try {
+        const redirRes = await fetch(`https://github.com/${GITHUB_REPO}/releases/latest`, {
+          redirect: 'manual',
+          headers: { 'User-Agent': 'MyVPN-Android-Mobile' },
+          signal: AbortSignal.timeout(6000),
+        });
+        const loc = redirRes.headers.get('location') || '';
+        const m = loc.match(/\/releases\/tag\/([^/?#]+)/);
+        if (m?.[1]) {
+          tagName = decodeURIComponent(m[1]);
+          htmlUrl = `https://github.com/${GITHUB_REPO}/releases/tag/${tagName}`;
+          apkName = 'MyVPN.apk';
+          apkDownloadUrl = `https://github.com/${GITHUB_REPO}/releases/download/${tagName}/MyVPN.apk`;
+        }
+      } catch {
+        // ignore offline
+      }
+    }
 
-      res.json({
-        repo: GITHUB_REPO,
-        hasRelease: true,
-        tagName: rel.tag_name || null,
-        publishedAt: rel.published_at || null,
-        htmlUrl: rel.html_url || fallbackUrl,
-        apkDownloadUrl: apk?.browser_download_url || null,
-        apkUrl: apk?.browser_download_url || null,
-        apkName: apk?.name || null,
-        apkSizeMb: apk?.size ? (apk.size / (1024 * 1024)).toFixed(1) : null,
+    let apkQrDataUrl: string | null = null;
+    const qrTarget = apkDownloadUrl || fallbackUrl;
+    try {
+      apkQrDataUrl = await QRCode.toDataURL(qrTarget, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 280,
+        color: {
+          dark: '#090D16',
+          light: '#FFFFFF',
+        },
       });
     } catch {
-      res.json({
-        repo: GITHUB_REPO,
-        hasRelease: false,
-        tagName: null,
-        publishedAt: null,
-        htmlUrl: fallbackUrl,
-        apkDownloadUrl: null,
-        apkName: null,
-        apkSizeMb: null,
-      });
+      // ignore QR error
     }
+
+    res.json({
+      repo: GITHUB_REPO,
+      hasRelease: Boolean(tagName && apkDownloadUrl),
+      tagName,
+      publishedAt,
+      htmlUrl,
+      apkDownloadUrl,
+      apkUrl: apkDownloadUrl,
+      apkName,
+      apkSizeMb,
+      apkQrDataUrl,
+    });
   });
 
   const distPath = path.join(__dirname, 'dist');

@@ -125,8 +125,22 @@ module.exports = function withWireGuard(config) {
         ],
       });
 
-      // Run OpenVPNService in the main foreground-protected process instead of an isolated :openvpn
-      // subprocess that OEM battery/RAM killers terminate when YouTube opens (no child <property> tags!)
+      upsertService({
+        $: {
+          'android:name': 'com.example.myvpn.MyOpenVpnService',
+          'android:enabled': 'true',
+          'android:exported': 'false',
+          'android:permission': 'android.permission.BIND_VPN_SERVICE',
+          'android:stopWithTask': 'false',
+        },
+        'intent-filter': [
+          {
+            action: [{ $: { 'android:name': 'android.net.VpnService' } }],
+          },
+        ],
+      });
+
+      // Run legacy OpenVPNService in main process (no child <property> tags!)
       upsertService({
         $: {
           'android:name': 'com.tim.openvpn.service.OpenVPNService',
@@ -140,7 +154,7 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 5. Copy VpnModule.java, VpnPackage.java, VpnKeepAliveService.java, and write res/xml/file_paths.xml
+  // 5. Copy VpnModule.java, VpnPackage.java, VpnKeepAliveService.java, MyOpenVpnService.java, and write res/xml/file_paths.xml
   config = withDangerousMod(config, [
     'android',
     async (cfg) => {
@@ -161,6 +175,10 @@ module.exports = function withWireGuard(config) {
       fs.copyFileSync(
         path.join(root, 'android-native/VpnKeepAliveService.java'),
         path.join(javaDir, 'VpnKeepAliveService.java')
+      );
+      fs.copyFileSync(
+        path.join(root, 'android-native/MyOpenVpnService.java'),
+        path.join(javaDir, 'MyOpenVpnService.java')
       );
 
       const xmlDir = path.join(
