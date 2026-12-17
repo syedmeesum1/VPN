@@ -11,4 +11,5 @@ openvpn-status.log
 .DS_Store
 dist/
 .env
-
+bun.lock
+public/assets/aistudio/

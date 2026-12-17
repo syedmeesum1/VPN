@@ -22,7 +22,7 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 2. Add WireGuard + OpenVPN dependencies AND legacy jniLibs packaging so native VPN binaries never fail
+  // 2. Add WireGuard + OpenVPN dependencies
   config = withAppBuildGradle(config, (cfg) => {
     const wgDep = 'implementation("com.wireguard.android:tunnel:1.0.20230706")';
     const ovpnDep = 'implementation("io.github.tim06:openvpn:1.1.3")';
@@ -30,12 +30,6 @@ module.exports = function withWireGuard(config) {
       cfg.modResults.contents = cfg.modResults.contents.replace(
         /dependencies\s*\{/,
         `dependencies {\n    ${wgDep}\n    ${ovpnDep}`
-      );
-    }
-    if (!cfg.modResults.contents.includes('useLegacyPackaging')) {
-      cfg.modResults.contents = cfg.modResults.contents.replace(
-        /android\s*\{/,
-        `android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }`
       );
     }
     return cfg;
@@ -61,11 +55,9 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 4. Add FileProvider, <queries>, VpnKeepAliveService, and Android 14+ foregroundServiceType merges
+  // 4. Add FileProvider, <queries>, and our own VpnKeepAliveService (without touching external AAR services)
   config = withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;
-    manifest.$ = manifest.$ || {};
-    manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
 
     manifest.queries = manifest.queries || [];
     manifest.queries.push({
@@ -103,76 +95,30 @@ module.exports = function withWireGuard(config) {
       }
 
       app.service = app.service || [];
-      const upsertService = (name, attrs, extraChildren = {}) => {
-        const idx = app.service.findIndex((s) => s.$?.['android:name'] === name);
-        const entry = { $: { 'android:name': name, ...attrs }, ...extraChildren };
-        if (idx >= 0) {
-          app.service[idx] = entry;
-        } else {
-          app.service.push(entry);
-        }
-      };
-
-      // Persistent Foreground Keep-Alive service so Android never kills MyVPN when YouTube opens
-      upsertService(
-        'com.example.myvpn.VpnKeepAliveService',
-        {
+      const keepAliveName = 'com.example.myvpn.VpnKeepAliveService';
+      const keepAliveEntry = {
+        $: {
+          'android:name': keepAliveName,
           'android:enabled': 'true',
           'android:exported': 'false',
           'android:stopWithTask': 'false',
           'android:foregroundServiceType': 'specialUse',
         },
-        {
-          property: [
-            {
-              $: {
-                'android:name': 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE',
-                'android:value': 'vpn_tunnel_keepalive',
-              },
+        property: [
+          {
+            $: {
+              'android:name': 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE',
+              'android:value': 'vpn_tunnel_keepalive',
             },
-          ],
-        }
-      );
-
-      // Ensure WireGuard GoBackend$VpnService survives background transitions & Android 14+ FGS rules
-      upsertService(
-        'com.wireguard.android.backend.GoBackend$VpnService',
-        {
-          'android:stopWithTask': 'false',
-          'android:foregroundServiceType': 'specialUse',
-          'tools:node': 'merge',
-        },
-        {
-          property: [
-            {
-              $: {
-                'android:name': 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE',
-                'android:value': 'wireguard_vpn_service',
-              },
-            },
-          ],
-        }
-      );
-
-      // Ensure tim06 OpenVPNService has Android 14+ foregroundServiceType="specialUse" & stopWithTask="false"
-      upsertService(
-        'com.tim.openvpn.service.OpenVPNService',
-        {
-          'android:stopWithTask': 'false',
-          'android:foregroundServiceType': 'specialUse',
-          'tools:node': 'merge',
-        },
-        {
-          property: [
-            {
-              $: {
-                'android:name': 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE',
-                'android:value': 'openvpn_tunnel_service',
-              },
-            },
-          ],
-        }
-      );
+          },
+        ],
+      };
+      const idx = app.service.findIndex((s) => s.$?.['android:name'] === keepAliveName);
+      if (idx >= 0) {
+        app.service[idx] = keepAliveEntry;
+      } else {
+        app.service.push(keepAliveEntry);
+      }
     }
     return cfg;
   });

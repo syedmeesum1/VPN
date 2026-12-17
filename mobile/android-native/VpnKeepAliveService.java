@@ -11,7 +11,6 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
-import androidx.core.app.NotificationCompat;
 
 /**
  * Persistent Foreground Service that prevents Android 12-15 Cached App Freezer
@@ -64,7 +63,7 @@ public class VpnKeepAliveService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             releaseLocks();
-            stopForeground(true);
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -131,14 +130,19 @@ public class VpnKeepAliveService extends Service {
             iconRes = android.R.drawable.ic_lock_lock;
         }
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(iconRes)
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+
+        builder.setSmallIcon(iconRes)
             .setContentTitle("MyVPN Protected")
             .setContentText("Active (" + proto + ") — All apps routed through VPN")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE);
+            .setCategory(Notification.CATEGORY_SERVICE);
 
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent);
