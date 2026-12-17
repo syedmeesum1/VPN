@@ -47,7 +47,7 @@ const WARP_PRESETS = [
 function getDnsPair(dnsMode?: string): [string, string] {
   if (dnsMode === 'adblock') return ['94.140.14.14', '94.140.15.15'];
   if (dnsMode === 'google') return ['8.8.8.8', '8.8.4.4'];
-  return ['1.1.1.1', '1.0.0.1'];
+  return ['1.1.1.1', '8.8.8.8'];
 }
 
 function injectOpenVpnCleanDns(rawConfig: string, dnsMode?: string): string {
@@ -222,7 +222,7 @@ async function startServer() {
 
   app.get('/api/servers/vpngate', async (req, res) => {
     try {
-      const dnsMode = typeof req.query.dns === 'string' ? req.query.dns : 'adblock';
+      const dnsMode = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
       const rawServers = await fetchLiveVpnGateServers();
       const servers = rawServers.map((s) => ({
         ...s,
@@ -288,17 +288,17 @@ async function startServer() {
         throw new Error('Cloudflare registration succeeded but peer public key was missing.');
       }
 
-      const dnsString = `${d1}, ${d2}`;
+      const dnsString = '1.1.1.1, 1.0.0.1';
       const wgConfig = [
         '[Interface]',
         `PrivateKey = ${priv}`,
-        `Address = ${v4}/32, ${v6}/128`,
+        `Address = ${v4}/32`,
         `DNS = ${dnsString}`,
-        'MTU = 1280',
+        'MTU = 1220',
         '',
         '[Peer]',
         `PublicKey = ${peerPub}`,
-        'AllowedIPs = 0.0.0.0/0, ::/0',
+        'AllowedIPs = 0.0.0.0/0',
         `Endpoint = ${chosenPreset.endpoint}`,
         'PersistentKeepalive = 25',
       ].join('\n');

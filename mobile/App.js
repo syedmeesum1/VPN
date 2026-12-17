@@ -33,10 +33,18 @@ const MIRROR_API_BASE = 'https://ais-pre-dfmlbvfto3oqzpe7ktad6y-1033730977882.as
 const PROFILES_KEY = 'myvpn_profiles_v1';
 const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
 const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
-const DNS_MODE_KEY = 'myvpn_dns_mode_v1';
+const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
+
+function isWarpProfileConfig(config) {
+  return /\b(162\.159\.|188\.114\.|cloudflareclient\.com)/i.test(config || '');
+}
 
 function applyDnsToConfig(config, dnsMode) {
-  const pair = dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '1.0.0.1'];
+  // Never overwrite Cloudflare WARP's native internal 1.1.1.1, 1.0.0.1 DNS
+  if (isWarpProfileConfig(config)) {
+    return config;
+  }
+  const pair = dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '8.8.8.8'];
   if (isOpenVpn(config)) {
     const cleaned = (config || '')
       .split('\n')
@@ -168,7 +176,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
-  const [dnsMode, setDnsMode] = useState('adblock');
+  const [dnsMode, setDnsMode] = useState('cloudflare');
   const [substatus, setSubstatus] = useState('Tap the button to secure your connection');
 
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -666,17 +674,17 @@ export default function App() {
           target = list[0];
         }
 
-        // Build smart candidate chain:
-        // - If VPNGate OpenVPN selected: try up to 3 VPNGate servers
-        // - If WARP+ WireGuard selected & ISP blocks UDP: auto-fallback to VPNGate TCP-443!
+        // Build smart candidate chain with real YouTube/Google HTTPS verification on every server:
+        // - Try up to 5 VPNGate TCP-443 servers so dead volunteer servers are skipped automatically
+        // - If WARP+ UDP is blocked by ISP DPI, automatically fall back to up to 4 verified TCP-443 servers
         const isVg = String(target.id).startsWith('vpngate-');
-        const isWarpTarget = String(target.id).startsWith('warp-');
+        const isWarpTarget = String(target.id).startsWith('warp-') || isWarpProfileConfig(target.config);
         let candidates = isVg
-          ? [target, ...currentProfiles.filter((p) => p.id !== target.id && String(p.id).startsWith('vpngate-')).slice(0, 2)]
+          ? [target, ...currentProfiles.filter((p) => p.id !== target.id && String(p.id).startsWith('vpngate-')).slice(0, 4)]
           : [target];
 
         if (isWarpTarget) {
-          const vgBackups = currentProfiles.filter((p) => String(p.id).startsWith('vpngate-')).slice(0, 2);
+          const vgBackups = currentProfiles.filter((p) => String(p.id).startsWith('vpngate-')).slice(0, 4);
           candidates = [target, ...vgBackups];
         }
 
@@ -684,9 +692,11 @@ export default function App() {
         let connectedProfile = null;
         for (let i = 0; i < candidates.length; i++) {
           const cand = candidates[i];
-          if (i > 0) {
-            setSubstatus(`Trying backup server (${cand.name})...`);
-          }
+          setSubstatus(
+            i === 0
+              ? `Connecting & verifying internet (${cand.name})...`
+              : `Server #${i} had no internet — trying ${cand.name}...`
+          );
           try {
             await VpnModule.connect(applyDnsToConfig(cand.config, dnsMode), excludedApps);
             connectedProfile = cand;
@@ -695,21 +705,28 @@ export default function App() {
             lastErr = e;
           }
         }
-        if (!connectedProfile && isWarpTarget) {
+        if (!connectedProfile && (isWarpTarget || isVg)) {
           try {
-            setSubstatus('UDP blocked on this Wi-Fi — switching to TCP-443...');
+            setSubstatus('Fetching fresh TCP-443 servers & verifying internet...');
             const vgList = await fetchVpnGateServers();
-            currentProfiles = [target, ...vgList.slice(0, 12)];
-            await VpnModule.connect(applyDnsToConfig(vgList[0].config, dnsMode), excludedApps);
-            connectedProfile = vgList[0];
-          } catch (e2) {
-            lastErr = e2;
+            const customKeep = currentProfiles.filter((p) => !String(p.id).startsWith('vpngate-'));
+            currentProfiles = [...customKeep, ...vgList];
+            for (let j = 0; j < Math.min(4, vgList.length); j++) {
+              setSubstatus(`Testing TCP-443 server #${j + 1} (${vgList[j].name})...`);
+              try {
+                await VpnModule.connect(applyDnsToConfig(vgList[j].config, dnsMode), excludedApps);
+                connectedProfile = vgList[j];
+                break;
+              } catch (e2) {
+                lastErr = e2;
+              }
+            }
+          } catch (e3) {
+            lastErr = e3;
           }
         }
-        if (!connectedProfile) throw lastErr || new Error('Failed to connect.');
-        if (connectedProfile.id !== target.id) {
-          await persistProfiles(currentProfiles, connectedProfile.id);
-        }
+        if (!connectedProfile) throw lastErr || new Error('Failed to verify internet on available VPN servers.');
+        await persistProfiles(currentProfiles, connectedProfile.id);
 
         const st = await VpnModule.status();
         const isUp = st === 'UP';
