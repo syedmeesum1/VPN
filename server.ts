@@ -26,9 +26,9 @@ const WARP_PRESETS = [
   },
   {
     id: 'pk-854',
-    label: 'Anti-Throttle — Port 854 (DNS-over-QUIC Port)',
-    endpoint: '162.159.192.1:854',
-    note: 'Routes WireGuard packets over port 854 when standard VPN UDP ports are throttled.',
+    label: 'Cloudflare Edge PoP — Port 4500 (Auto-Assigned)',
+    endpoint: '162.159.192.1:4500',
+    note: 'Uses Cloudflare primary Anycast PoP on UDP 4500 for low-latency YouTube & Telegram.',
   },
   {
     id: 'pk-1701',
@@ -51,14 +51,26 @@ function getDnsPair(dnsMode?: string): [string, string] {
 }
 
 function injectOpenVpnCleanDns(rawConfig: string, dnsMode?: string): string {
-  const [d1, d2] = getDnsPair(dnsMode);
+  // Volunteer VPNGate servers pass YouTube & Telegram fastest with universal 1.1.1.1 & 8.8.8.8
+  const [d1, d2] = dnsMode === 'google' ? ['8.8.8.8', '1.1.1.1'] : ['1.1.1.1', '8.8.8.8'];
+  const isTcp = /^\s*proto\s+tcp/im.test(rawConfig);
   const filtered = rawConfig
     .split(/\r?\n/)
-    .filter((line) => !/^\s*(dhcp-option\s+dns|block-ipv6)\b/i.test(line))
+    .filter((line) => {
+      if (/^\s*(dhcp-option\s+dns|block-ipv6|inactive\s+|ping-exit\s+)\b/i.test(line)) return false;
+      if (isTcp && /^\s*explicit-exit-notify\b/i.test(line)) return false;
+      return true;
+    })
     .join('\n')
     .trim();
   const hasKeepalive = /^\s*(keepalive|ping)\s+/im.test(filtered);
-  return `${filtered}\ndhcp-option DNS ${d1}\ndhcp-option DNS ${d2}${hasKeepalive ? '' : '\nkeepalive 10 60'}\n`;
+  const hasDataCiphers = /^\s*data-ciphers\s+/im.test(filtered);
+  const cipherMatch = filtered.match(/^\s*cipher\s+([^\s]+)/im);
+  const dataCipherLine =
+    !hasDataCiphers && cipherMatch?.[1]
+      ? `\ndata-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:${cipherMatch[1].trim()}`
+      : '';
+  return `${filtered}${dataCipherLine}\ndhcp-option DNS ${d1}\ndhcp-option DNS ${d2}${hasKeepalive ? '' : '\nkeepalive 10 60'}\n`;
 }
 
 interface CachedVpnGate {
@@ -122,7 +134,7 @@ async function fetchLiveVpnGateServers() {
     const sessions = Number.parseInt(cols[7] || '0', 10) || 0;
     const b64 = (cols[14] || '').trim();
 
-    if (!ip || !b64) continue;
+    if (!ip || !b64 || speedNum < 5) continue;
 
     let rawCfg = '';
     try {
@@ -164,8 +176,11 @@ async function fetchLiveVpnGateServers() {
     }
   }
 
+  const qualityScore = (s: CachedVpnGate['servers'][number]) =>
+    Math.min(s.speedNum, 450) - s.pingNum * 0.75 - Math.min(s.sessions, 400) * 0.35;
+
   const sortByQuality = (a: CachedVpnGate['servers'][number], b: CachedVpnGate['servers'][number]) =>
-    b.speedNum - a.speedNum || a.pingNum - b.pingNum;
+    qualityScore(b) - qualityScore(a);
 
   tcp443.sort(sortByQuality);
   tcpOther.sort(sortByQuality);
@@ -281,25 +296,36 @@ async function startServer() {
       };
 
       const v4 = data?.config?.interface?.addresses?.v4 || '172.16.0.2';
-      const v6 = data?.config?.interface?.addresses?.v6 || 'fd00:10:8::2';
+      const v6 = (data?.config?.interface?.addresses?.v6 || '').trim();
       const peerPub = data?.config?.peers?.[0]?.public_key;
+      const rawPeerV4 = (data?.config?.peers?.[0]?.endpoint?.v4 || '').trim();
+      const assignedPeerIp = rawPeerV4 ? rawPeerV4.split(':')[0] : '';
 
       if (!peerPub) {
         throw new Error('Cloudflare registration succeeded but peer public key was missing.');
       }
 
-      const dnsString = '1.1.1.1, 1.0.0.1';
+      const finalEndpoint =
+        presetId === 'pk-854' && assignedPeerIp ? `${assignedPeerIp}:4500` : chosenPreset.endpoint;
+
+      const dnsString = v6
+        ? '1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001'
+        : '1.1.1.1, 1.0.0.1';
+      const addressString = v6 ? `${v4}/32, ${v6}/128` : `${v4}/32`;
+      const allowedString = v6 ? '0.0.0.0/0, ::/0' : '0.0.0.0/0';
+
+      // MTU = 1280 (RFC 9000 QUIC & RFC 8200 minimum) + Dual-Stack IPv6 capture (prevents GoBackend allowFamily leak)
       const wgConfig = [
         '[Interface]',
         `PrivateKey = ${priv}`,
-        `Address = ${v4}/32`,
+        `Address = ${addressString}`,
         `DNS = ${dnsString}`,
-        'MTU = 1220',
+        'MTU = 1280',
         '',
         '[Peer]',
         `PublicKey = ${peerPub}`,
-        'AllowedIPs = 0.0.0.0/0',
-        `Endpoint = ${chosenPreset.endpoint}`,
+        `AllowedIPs = ${allowedString}`,
+        `Endpoint = ${finalEndpoint}`,
         'PersistentKeepalive = 25',
       ].join('\n');
 
@@ -316,13 +342,13 @@ async function startServer() {
       res.json({
         profile: {
           id: `warp-${Date.now()}`,
-          name: `WARP+ Clean (${chosenPreset.endpoint})`,
-          region: 'Free • Anti-Block',
+          name: `WARP+ Dual-Stack (${finalEndpoint})`,
+          region: 'Dual-Stack • MTU 1280 • QUIC Ready',
           countryCode: 'CF',
-          endpoint: chosenPreset.endpoint,
-          dns: dnsString,
+          endpoint: finalEndpoint,
+          dns: '1.1.1.1, 1.0.0.1',
           ipv4: v4,
-          ipv6: v6,
+          ipv6: v6 || '::',
           config: wgConfig,
         },
         qrDataUrl,
@@ -457,6 +483,7 @@ async function startServer() {
         publishedAt: rel.published_at || null,
         htmlUrl: rel.html_url || fallbackUrl,
         apkDownloadUrl: apk?.browser_download_url || null,
+        apkUrl: apk?.browser_download_url || null,
         apkName: apk?.name || null,
         apkSizeMb: apk?.size ? (apk.size / (1024 * 1024)).toFixed(1) : null,
       });

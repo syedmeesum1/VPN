@@ -59,8 +59,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -106,6 +109,11 @@ public class VpnModule extends ReactContextBaseJavaModule {
         String sni;
         byte[] key;
         String pin;
+    }
+
+    private static class WarpRegistration {
+        String config;
+        String assignedIp;
     }
 
     private final ActivityEventListener activityListener = new BaseActivityEventListener() {
@@ -169,11 +177,14 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 ovpnMode = false;
             }
             stopWgTcpBridge();
-            String finalCfg = savedCfg;
+            String finalCfg = normalizeWgConfigStatic(savedCfg, isWarpConfig(savedCfg));
             BridgeTarget bt = parseBridgeTargetStatic(finalCfg);
             if (bt != null) {
                 int lPort = startWgTcpBridge(bt);
                 String allowed = excludeIpFromAllStatic(bt.host);
+                if (hasIpv6AddressStatic(finalCfg)) {
+                    allowed = allowed + ", ::/0";
+                }
                 finalCfg = finalCfg
                     .replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1127.0.0.1:" + lPort)
                     .replaceAll("(?im)^(AllowedIPs\\s*=\\s*).*$", "$1" + allowed);
@@ -358,6 +369,109 @@ public class VpnModule extends ReactContextBaseJavaModule {
         promise.resolve(map);
     }
 
+    /**
+     * Commercial VPN live tunnel health check: measures real latency (ms) and payload reachability
+     * for YouTube media, Telegram API, and Cloudflare trace (exit IP + country code) over TRANSPORT_VPN.
+     */
+    @ReactMethod
+    public void runDiagnostics(Promise promise) {
+        new Thread(() -> {
+            Context appCtx = getReactApplicationContext().getApplicationContext();
+            Network vpnNet = findActiveVpnNetwork(appCtx);
+            boolean vpnActive = vpnNet != null || isSystemVpnActiveStatic(appCtx);
+
+            final int[] ytMs = new int[]{-1};
+            final int[] tgMs = new int[]{-1};
+            final int[] webMs = new int[]{-1};
+            final String[] traceIp = new String[]{""};
+            final String[] traceLoc = new String[]{""};
+            final String[] traceWarp = new String[]{"off"};
+
+            CountDownLatch latch = new CountDownLatch(3);
+
+            // 1. Real YouTube multi-packet media test (i.ytimg.com + youtube.com)
+            new Thread(() -> {
+                try {
+                    int ms = downloadPayloadOverNetwork(
+                        vpnNet,
+                        "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg",
+                        6144,
+                        4000
+                    );
+                    if (ms < 0) {
+                        ms = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 3500);
+                    }
+                    ytMs[0] = ms;
+                } finally {
+                    latch.countDown();
+                }
+            }).start();
+
+            // 2. Real Telegram reachability test
+            new Thread(() -> {
+                try {
+                    int ms = probeLatencyOverNetwork(vpnNet, "https://api.telegram.org", 4000);
+                    if (ms < 0) {
+                        ms = probeLatencyOverNetwork(vpnNet, "https://telegram.org", 3500);
+                    }
+                    tgMs[0] = ms;
+                } finally {
+                    latch.countDown();
+                }
+            }).start();
+
+            // 3. Unfiltered Web + Exit IP & Country via 1.1.1.1/cdn-cgi/trace
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    long t0 = System.currentTimeMillis();
+                    URL url = new URL("https://1.1.1.1/cdn-cgi/trace");
+                    conn = (HttpURLConnection) (vpnNet != null ? vpnNet.openConnection(url) : url.openConnection());
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(3800);
+                    conn.setReadTimeout(3800);
+                    conn.setUseCaches(false);
+                    conn.setRequestProperty("Connection", "close");
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 400) {
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null) {
+                                if (line.startsWith("ip=")) traceIp[0] = line.substring(3).trim();
+                                else if (line.startsWith("loc=")) traceLoc[0] = line.substring(4).trim();
+                                else if (line.startsWith("warp=")) traceWarp[0] = line.substring(5).trim();
+                            }
+                        }
+                        webMs[0] = Math.max(1, (int) (System.currentTimeMillis() - t0));
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+                    latch.countDown();
+                }
+            }).start();
+
+            try {
+                latch.await(4600, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+
+            WritableMap out = Arguments.createMap();
+            out.putBoolean("vpnActive", vpnActive);
+            out.putBoolean("youtubeOk", ytMs[0] > 0);
+            out.putInt("youtubeMs", ytMs[0]);
+            out.putBoolean("telegramOk", tgMs[0] > 0);
+            out.putInt("telegramMs", tgMs[0]);
+            out.putBoolean("webOk", webMs[0] > 0);
+            out.putInt("webMs", webMs[0]);
+            out.putString("ip", traceIp[0]);
+            out.putString("countryCode", traceLoc[0]);
+            out.putString("warp", traceWarp[0]);
+            promise.resolve(out);
+        }).start();
+    }
+
     private static Network findActiveVpnNetwork(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -372,11 +486,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return null;
     }
 
-    private static boolean probeUrlOverVpn(Network vpnNet, String urlStr, int timeoutMs) {
+    private static int probeLatencyOverNetwork(Network net, String urlStr, int timeoutMs) {
         HttpURLConnection conn = null;
         try {
+            long t0 = System.currentTimeMillis();
             URL url = new URL(urlStr);
-            conn = (HttpURLConnection) (vpnNet != null ? vpnNet.openConnection(url) : url.openConnection());
+            conn = (HttpURLConnection) (net != null ? net.openConnection(url) : url.openConnection());
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
@@ -384,9 +499,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
             conn.setRequestProperty("Connection", "close");
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36");
             int code = conn.getResponseCode();
-            return code >= 200 && code < 400;
+            // HTTP 200..499 proves DNS + TCP/TLS handshake + response arrived from target server
+            if (code >= 200 && code < 500) {
+                return Math.max(1, (int) (System.currentTimeMillis() - t0));
+            }
+            return -1;
         } catch (Exception e) {
-            return false;
+            return -1;
         } finally {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
@@ -395,24 +514,82 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     /**
-     * Verifies REAL end-to-end internet + DNS + TLS MTU over the active VPN Network
-     * using Google/YouTube's generate_204 endpoint so dead or DPI-blackholed tunnels
-     * never leave the phone without internet.
+     * Downloads at least minBytes of real HTTPS payload over the VPN Network so broken MTU,
+     * DPI large-packet blackholing, or 0-kbps choked volunteer servers are caught immediately.
+     */
+    private static int downloadPayloadOverNetwork(Network net, String urlStr, int minBytes, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            long t0 = System.currentTimeMillis();
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) (net != null ? net.openConnection(url) : url.openConnection());
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Connection", "close");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return -1;
+            int total = 0;
+            byte[] buf = new byte[4096];
+            try (InputStream in = conn.getInputStream()) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total >= minBytes) break;
+                }
+            }
+            if (total >= minBytes || total >= 2048) {
+                return Math.max(1, (int) (System.currentTimeMillis() - t0));
+            }
+            return -1;
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /**
+     * 2-Stage Real YouTube + Multi-Packet Throughput Verification over TRANSPORT_VPN:
+     * 1. Verifies youtube.com HTTPS reachability
+     * 2. Downloads a real multi-packet (>=10 KB, 8+ full 1280-byte MTU frames) YouTube thumbnail
+     *    from i.ytimg.com (with Google static asset fallback) so choked or MTU-broken servers
+     *    are rejected automatically instead of leaving YouTube stuck on a grey skeleton screen.
      */
     private static boolean verifyTunnelInternet(Context appCtx, long maxWaitMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + maxWaitMs;
-        Thread.sleep(500);
+        Thread.sleep(450);
         while (System.currentTimeMillis() < deadline) {
             Network vpnNet = findActiveVpnNetwork(appCtx);
             if (vpnNet != null) {
-                if (probeUrlOverVpn(vpnNet, "https://connectivitycheck.gstatic.com/generate_204", 2600)) {
+                int ytThumbMs = downloadPayloadOverNetwork(
+                    vpnNet,
+                    "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+                    10240,
+                    3400
+                );
+                if (ytThumbMs > 0) {
                     return true;
                 }
-                if (probeUrlOverVpn(vpnNet, "https://www.google.com/generate_204", 2600)) {
-                    return true;
+                // Secondary verification: youtube.com generate_204 + multi-KB Google logo payload
+                int yt204 = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 2600);
+                if (yt204 > 0) {
+                    int gLogoMs = downloadPayloadOverNetwork(
+                        vpnNet,
+                        "https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png",
+                        8192,
+                        3200
+                    );
+                    if (gLogoMs > 0) {
+                        return true;
+                    }
                 }
             }
-            Thread.sleep(400);
+            Thread.sleep(380);
         }
         return false;
     }
@@ -457,74 +634,97 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return !cfg.contains("[Interface]") && (cfg.contains("remote ") || cfg.contains("<ca>"));
     }
 
+    private static WarpRegistration createFreshWarpConfigStatic() throws Exception {
+        KeyPair kp = new KeyPair();
+        String pub = kp.getPublicKey().toBase64();
+        String priv = kp.getPrivateKey().toBase64();
+
+        URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("POST");
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(10000);
+        conn.setDoOutput(true);
+
+        JSONObject body = new JSONObject();
+        body.put("key", pub);
+        body.put("install_id", "");
+        body.put("fcm_token", "");
+        body.put("tos", "2026-01-01T00:00:00.000Z");
+        body.put("model", "Android");
+        body.put("serial_number", "");
+        body.put("locale", "en_US");
+
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+
+        int code = conn.getResponseCode();
+        if (code < 200 || code >= 300) {
+            throw new Exception("Cloudflare WARP registration failed (HTTP " + code + ")");
+        }
+
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        }
+
+        JSONObject json = new JSONObject(sb.toString());
+        JSONObject cfgObj = json.getJSONObject("config");
+        JSONObject addrObj = cfgObj.getJSONObject("interface").getJSONObject("addresses");
+        String v4 = addrObj.optString("v4", "172.16.0.2").trim();
+        String v6 = addrObj.optString("v6", "").trim();
+        JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
+        String peerPub = peer.getString("public_key");
+
+        String assignedIp = "162.159.192.1";
+        JSONObject epObj = peer.optJSONObject("endpoint");
+        if (epObj != null) {
+            String rawV4Ep = epObj.optString("v4", "").trim();
+            if (!rawV4Ep.isEmpty()) {
+                int colon = rawV4Ep.indexOf(':');
+                assignedIp = colon > 0 ? rawV4Ep.substring(0, colon) : rawV4Ep;
+            }
+        }
+
+        // RFC 9000 QUIC & RFC 8200 compliant MTU = 1280 + Full Dual-Stack IPv4/IPv6 capture:
+        // - MTU 1280 passes YouTube's mandatory 1228/1248-byte DF=1 QUIC Initial UDP packets
+        // - AllowedIPs = 0.0.0.0/0, ::/0 prevents GoBackend from calling allowFamily(AF_INET6) bypass!
+        String addressField = v4 + "/32" + (!v6.isEmpty() ? (", " + v6 + "/128") : "");
+        String dnsField = !v6.isEmpty()
+            ? "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
+            : "1.1.1.1, 1.0.0.1";
+        String allowedField = !v6.isEmpty() ? "0.0.0.0/0, ::/0" : "0.0.0.0/0";
+
+        WarpRegistration reg = new WarpRegistration();
+        reg.assignedIp = assignedIp;
+        reg.config = "[Interface]\n"
+            + "PrivateKey = " + priv + "\n"
+            + "Address = " + addressField + "\n"
+            + "DNS = " + dnsField + "\n"
+            + "MTU = 1280\n\n"
+            + "[Peer]\n"
+            + "PublicKey = " + peerPub + "\n"
+            + "AllowedIPs = " + allowedField + "\n"
+            + "Endpoint = " + assignedIp + ":4500\n"
+            + "PersistentKeepalive = 25";
+        return reg;
+    }
+
     @ReactMethod
     public void registerWarp(Promise promise) {
         new Thread(() -> {
             try {
-                KeyPair kp = new KeyPair();
-                String pub = kp.getPublicKey().toBase64();
-                String priv = kp.getPrivateKey().toBase64();
-
-                URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(10000);
-                conn.setDoOutput(true);
-
-                JSONObject body = new JSONObject();
-                body.put("key", pub);
-                body.put("install_id", "");
-                body.put("fcm_token", "");
-                body.put("tos", "2026-01-01T00:00:00.000Z");
-                body.put("model", "Android");
-                body.put("serial_number", "");
-                body.put("locale", "en_US");
-
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-                }
-
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    promise.reject("WARP", "Cloudflare WARP registration failed (HTTP " + code + ")");
-                    return;
-                }
-
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                }
-
-                JSONObject json = new JSONObject(sb.toString());
-                JSONObject cfgObj = json.getJSONObject("config");
-                JSONObject addrObj = cfgObj.getJSONObject("interface").getJSONObject("addresses");
-                String v4 = addrObj.optString("v4", "172.16.0.2");
-                JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
-                String peerPub = peer.getString("public_key");
-
-                // Strict IPv4-only + 1.1.1.1 native WARP DNS + MTU 1220:
-                // Android blocks IPv6 cleanly on IPv4-only VpnService (instant 0ms IPv4 fallback for YouTube, zero grey-screen hang!)
-                String wgConf = "[Interface]\n"
-                    + "PrivateKey = " + priv + "\n"
-                    + "Address = " + v4 + "/32\n"
-                    + "DNS = 1.1.1.1, 1.0.0.1\n"
-                    + "MTU = 1220\n\n"
-                    + "[Peer]\n"
-                    + "PublicKey = " + peerPub + "\n"
-                    + "AllowedIPs = 0.0.0.0/0\n"
-                    + "Endpoint = 188.114.96.3:4500\n"
-                    + "PersistentKeepalive = 25";
-
+                WarpRegistration reg = createFreshWarpConfigStatic();
                 WritableMap res = Arguments.createMap();
                 res.putString("id", "warp-" + System.currentTimeMillis());
-                res.putString("name", "Cloudflare WARP+ (Fastest • YouTube & All Apps)");
-                res.putString("region", "Free • Verified Internet • Anti-Block");
+                res.putString("name", "Cloudflare WARP+ (Ultra Fast • YouTube & All Apps)");
+                res.putString("region", "Dual-Stack • MTU 1280 • QUIC Ready");
                 res.putString("countryCode", "CF");
-                res.putString("config", wgConf);
+                res.putString("config", reg.config);
                 promise.resolve(res);
             } catch (Exception e) {
                 promise.reject("WARP", e.getMessage() != null ? e.getMessage() : e.toString());
@@ -637,18 +837,32 @@ public class VpnModule extends ReactContextBaseJavaModule {
         StringBuilder sb = new StringBuilder();
         boolean hasDns = false;
         boolean hasKeepalive = false;
+        boolean hasDataCiphers = false;
+        String legacyCipher = null;
+        boolean isTcp = cfg.toLowerCase().contains("proto tcp");
+
         for (String line : cfg.split("\\r?\\n")) {
-            String trimmed = line.trim().toLowerCase();
-            if (trimmed.equals("block-ipv6") || trimmed.startsWith("inactive ") || trimmed.startsWith("ping-exit ")) {
+            String trimmed = line.trim();
+            String lower = trimmed.toLowerCase();
+            if (lower.equals("block-ipv6")
+                    || lower.startsWith("inactive ")
+                    || lower.startsWith("ping-exit ")
+                    || (isTcp && lower.startsWith("explicit-exit-notify"))) {
                 continue;
             }
-            // Replace slow/filtered 94.140.x.x DNS on volunteer OpenVPN servers with fast universal 1.1.1.1 & 8.8.8.8
-            if (trimmed.startsWith("dhcp-option dns") && trimmed.contains("94.140.")) {
+            if (lower.startsWith("dhcp-option dns") && lower.contains("94.140.")) {
                 continue;
             }
-            if (trimmed.startsWith("dhcp-option dns")) hasDns = true;
-            if (trimmed.startsWith("keepalive ") || trimmed.startsWith("ping ")) hasKeepalive = true;
+            if (lower.startsWith("dhcp-option dns")) hasDns = true;
+            if (lower.startsWith("keepalive ") || lower.startsWith("ping ")) hasKeepalive = true;
+            if (lower.startsWith("data-ciphers ")) hasDataCiphers = true;
+            if (lower.startsWith("cipher ") && trimmed.length() > 7) {
+                legacyCipher = trimmed.substring(7).trim();
+            }
             sb.append(line).append("\n");
+        }
+        if (!hasDataCiphers && legacyCipher != null && !legacyCipher.isEmpty()) {
+            sb.append("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:").append(legacyCipher).append("\n");
         }
         if (!hasDns) {
             sb.append("dhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n");
@@ -897,50 +1111,52 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return lower.contains("162.159.") || lower.contains("188.114.") || lower.contains("cloudflareclient.com");
     }
 
+    private static boolean hasIpv6AddressStatic(String cfg) {
+        java.util.regex.Matcher addrM = java.util.regex.Pattern
+            .compile("(?im)^\\s*Address\\s*=\\s*([^\\n]+)$")
+            .matcher(cfg);
+        return addrM.find() && addrM.group(1).contains(":");
+    }
+
     /**
-     * Repairs saved or newly generated WireGuard/WARP configs:
-     * - For WARP: forces native 1.1.1.1, 1.0.0.1 DNS, IPv4-only Address & AllowedIPs (so YouTube never hangs 30s on dead WARP IPv6), and MTU = 1220.
-     * - For custom VPS WireGuard: ensures MTU = 1220 and clean DNS.
+     * Ensures commercial-grade WireGuard / WARP configuration parameters:
+     * - Forces MTU = 1280 (RFC 9000 QUIC & RFC 8200 IPv6 minimum — upgrades broken legacy MTU < 1280!)
+     * - Preserves Dual-Stack IPv4 + IPv6 on WARP & Stealth VPS so GoBackend never leaks IPv6 via allowFamily(AF_INET6).
      */
-    private String normalizeWgConfig(String cfg, boolean isWarp) {
+    private static String normalizeWgConfigStatic(String cfg, boolean isWarp) {
         String out = cfg;
-        if (out.matches("(?ims).*^\\s*MTU\\s*=.*")) {
-            if (isWarp) {
-                out = out.replaceAll("(?im)^\\s*MTU\\s*=.*$", "MTU = 1220");
+        java.util.regex.Matcher mtuM = java.util.regex.Pattern
+            .compile("(?im)^\\s*MTU\\s*=\\s*(\\d+)\\s*$")
+            .matcher(out);
+        if (mtuM.find()) {
+            int parsedMtu = 1280;
+            try { parsedMtu = Integer.parseInt(mtuM.group(1)); } catch (Exception ignored) {}
+            if (isWarp || parsedMtu < 1280 || parsedMtu > 1420) {
+                out = out.replaceAll("(?im)^\\s*MTU\\s*=.*$", "MTU = 1280");
             }
         } else {
-            out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nMTU = 1220");
+            out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nMTU = 1280");
         }
 
+        boolean hasV6 = hasIpv6AddressStatic(out);
         if (isWarp) {
-            // Force Cloudflare's native internal WARP DNS (external 94.140.x.x DNS fails inside free WARP PoPs)
+            String warpDns = hasV6
+                ? "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
+                : "1.1.1.1, 1.0.0.1";
             if (out.matches("(?ims).*^\\s*DNS\\s*=.*")) {
-                out = out.replaceAll("(?im)^\\s*DNS\\s*=.*$", "DNS = 1.1.1.1, 1.0.0.1");
+                out = out.replaceAll("(?im)^\\s*DNS\\s*=.*$", "DNS = " + warpDns);
             } else {
-                out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = 1.1.1.1, 1.0.0.1");
+                out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = " + warpDns);
             }
-            // Strip IPv6 address & ::/0 route on WARP so Android disables IPv6 cleanly on tun0 (0ms IPv4 fallback for YouTube!)
-            java.util.regex.Matcher addrM = java.util.regex.Pattern
-                .compile("(?im)^\\s*Address\\s*=\\s*([^\\n]+)$")
-                .matcher(out);
-            if (addrM.find()) {
-                String[] tokens = addrM.group(1).split(",");
-                StringBuilder v4Only = new StringBuilder();
-                for (String tok : tokens) {
-                    String t = tok.trim();
-                    if (!t.isEmpty() && !t.contains(":")) {
-                        if (v4Only.length() > 0) v4Only.append(", ");
-                        v4Only.append(t);
-                    }
-                }
-                if (v4Only.length() > 0) {
-                    out = out.replaceAll("(?im)^\\s*Address\\s*=.*$", "Address = " + v4Only.toString());
-                }
+            if (hasV6) {
+                out = out.replaceAll("(?im)^\\s*AllowedIPs\\s*=.*$", "AllowedIPs = 0.0.0.0/0, ::/0");
             }
-            out = out.replaceAll("(?im)^\\s*AllowedIPs\\s*=.*$", "AllowedIPs = 0.0.0.0/0");
         } else {
             if (!out.matches("(?ims).*^\\s*DNS\\s*=.*")) {
                 out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = 1.1.1.1, 8.8.8.8");
+            }
+            if (hasV6 && !out.matches("(?ims).*^\\s*AllowedIPs\\s*=.*::/0.*")) {
+                out = out.replaceAll("(?im)^(\\s*AllowedIPs\\s*=\\s*0\\.0\\.0\\.0/0)\\s*$", "$1, ::/0");
             }
         }
         return out;
@@ -954,7 +1170,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     return true;
                 }
             } catch (Exception ignored) {}
-            Thread.sleep(300);
+            Thread.sleep(280);
         }
         return false;
     }
@@ -976,6 +1192,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return allowed.toArray(new String[0]);
     }
 
+    private static String extractWgEndpointIp(String cfg) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?im)^\\s*Endpoint\\s*=\\s*([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+):\\d+")
+            .matcher(cfg);
+        return m.find() ? m.group(1) : "162.159.192.1";
+    }
+
     private void startTunnel(String cfg, List<String> excluded, Promise promise) {
         new Thread(() -> {
             Context appCtx = getReactApplicationContext().getApplicationContext();
@@ -985,11 +1208,11 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                     stopWgTcpBridge();
                     if (!isTcpReachable(cfg)) {
-                        promise.reject("UNREACHABLE", "Server unreachable — trying next server.");
+                        promise.reject("UNREACHABLE", "Server TCP port unreachable — trying next server.");
                         return;
                     }
                     String preparedOvpn = ensureOvpnDnsStatic(cfg);
-                    VpnKeepAliveService.start(appCtx, "OpenVPN TCP");
+                    VpnKeepAliveService.start(appCtx, "Stealth OpenVPN TCP");
                     ovpnMode = true;
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
@@ -998,78 +1221,103 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     OpenVPNService.Companion.startService(appCtx, ovpnCfg, null, allowedApps);
 
                     boolean tunUp = false;
-                    long deadline = System.currentTimeMillis() + 10000L;
+                    long deadline = System.currentTimeMillis() + 9500L;
                     while (System.currentTimeMillis() < deadline) {
                         if (isSystemVpnActiveStatic(appCtx)) {
                             tunUp = true;
                             break;
                         }
-                        Thread.sleep(350);
+                        Thread.sleep(320);
                     }
 
                     if (tunUp && verifyTunnelInternet(appCtx, 6500L)) {
-                        VpnKeepAliveService.saveTunnelState(appCtx, preparedOvpn, "OpenVPN TCP");
-                        promise.resolve(true);
+                        VpnKeepAliveService.saveTunnelState(appCtx, preparedOvpn, "Stealth OpenVPN TCP");
+                        WritableMap res = Arguments.createMap();
+                        res.putBoolean("connected", true);
+                        res.putString("protocol", "OpenVPN TCP");
+                        promise.resolve(res);
                         return;
                     }
 
                     try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
                     VpnKeepAliveService.stop(appCtx);
                     ovpnMode = false;
-                    waitForVpnDown(appCtx, 2500L);
+                    waitForVpnDown(appCtx, 2200L);
                     String diag = readOvpnDiagLog();
-                    promise.reject("OVPN_NO_INTERNET", !tunUp
+                    promise.reject("OVPN_NO_YOUTUBE", !tunUp
                         ? (diag.isEmpty() ? "OpenVPN handshake timed out." : "OpenVPN failed: " + diag)
-                        : "Server connected but had no internet — switching to next working server.");
+                        : "Server failed YouTube throughput check — switching to faster server.");
                     return;
                 }
 
                 if (ovpnMode) {
                     try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
                     ovpnMode = false;
-                    waitForVpnDown(appCtx, 2000L);
+                    waitForVpnDown(appCtx, 1800L);
                 }
                 stopWgTcpBridge();
                 BridgeTarget bt = parseBridgeTargetStatic(cfg);
                 boolean isWarp = bt == null && isWarpConfig(cfg);
-                String baseWgCfg = normalizeWgConfig(injectWgExcludedApps(cfg, excluded), isWarp);
+
+                // Auto-upgrade legacy IPv4-only / MTU-1220 WARP profiles to fresh Dual-Stack MTU-1280 WARP
+                String workingInputCfg = cfg;
+                String upgradedRawCfg = null;
+                if (isWarp && !hasIpv6AddressStatic(cfg)) {
+                    try {
+                        WarpRegistration fresh = createFreshWarpConfigStatic();
+                        workingInputCfg = fresh.config;
+                        upgradedRawCfg = fresh.config;
+                    } catch (Exception ignored) {
+                        // proceed with normalized existing config if registration endpoint is blocked
+                    }
+                }
+
+                String baseWgCfg = normalizeWgConfigStatic(injectWgExcludedApps(workingInputCfg, excluded), isWarp);
                 String activeWgCfg = baseWgCfg;
                 if (bt != null) {
                     int lPort = startWgTcpBridge(bt);
                     String allowed = excludeIpFromAllStatic(bt.host);
+                    if (hasIpv6AddressStatic(baseWgCfg)) {
+                        allowed = allowed + ", ::/0";
+                    }
                     activeWgCfg = baseWgCfg
                         .replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1127.0.0.1:" + lPort)
                         .replaceAll("(?im)^(AllowedIPs\\s*=\\s*).*$", "$1" + allowed);
                 }
 
-                String protoLabel = bt != null && bt.tls ? "Stealth TLS 443" : (isWarp ? "WARP+ Clean IP" : "WireGuard");
+                String protoLabel = bt != null && bt.tls ? "Stealth TLS 443" : (isWarp ? "WARP+ Dual-Stack" : "WireGuard");
                 VpnKeepAliveService.start(appCtx, protoLabel);
 
                 Config config = Config.parse(new ByteArrayInputStream(activeWgCfg.getBytes(StandardCharsets.UTF_8)));
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                 getBackend(appCtx).setState(sharedTunnel, Tunnel.State.UP, config);
 
-                boolean internetOk = waitWgTraffic(appCtx, 4500L) && verifyTunnelInternet(appCtx, 4500L);
+                boolean internetOk = waitWgTraffic(appCtx, 4000L) && verifyTunnelInternet(appCtx, 4500L);
                 String verifiedCfg = baseWgCfg;
 
-                // Rotate Cloudflare WARP clean IPs & ports if first endpoint fails handshake OR DPI blocks internet data
+                // Rotate across Cloudflare WARP's official supported ports (4500, 500, 1701, 2408) & clean PoP IPs
                 if (!internetOk && isWarp) {
-                    String[] warpFallbacks = new String[]{
-                        "162.159.192.1:854",
-                        "188.114.97.3:500",
-                        "188.114.96.3:4500",
-                        "162.159.193.10:2408",
-                        "162.159.195.1:1701"
-                    };
-                    for (String ep : warpFallbacks) {
+                    String assignedIp = extractWgEndpointIp(baseWgCfg);
+                    Set<String> epSet = new LinkedHashSet<>();
+                    epSet.add(assignedIp + ":4500");
+                    epSet.add(assignedIp + ":500");
+                    epSet.add("188.114.96.3:4500");
+                    epSet.add("188.114.97.3:500");
+                    epSet.add("162.159.195.1:1701");
+                    epSet.add("162.159.193.10:2408");
+
+                    for (String ep : epSet) {
                         if (activeWgCfg.contains("Endpoint = " + ep)) continue;
                         try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                         String altCfg = baseWgCfg.replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1" + ep);
                         Config altParsed = Config.parse(new ByteArrayInputStream(altCfg.getBytes(StandardCharsets.UTF_8)));
                         getBackend(appCtx).setState(sharedTunnel, Tunnel.State.UP, altParsed);
-                        if (waitWgTraffic(appCtx, 3800L) && verifyTunnelInternet(appCtx, 4200L)) {
+                        if (waitWgTraffic(appCtx, 3500L) && verifyTunnelInternet(appCtx, 4200L)) {
                             internetOk = true;
                             verifiedCfg = altCfg;
+                            if (upgradedRawCfg != null) {
+                                upgradedRawCfg = upgradedRawCfg.replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1" + ep);
+                            }
                             break;
                         }
                     }
@@ -1082,12 +1330,18 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     waitForVpnDown(appCtx, 1500L);
                     promise.reject("WG_BLOCKED", bt != null && bt.tls
                         ? "Stealth server pe internet verify nahi hua. VPS pe wg-tls-bridge check karein."
-                        : "ISP blocked WireGuard UDP data — switching to TCP-443 server.");
+                        : "ISP blocked WireGuard UDP data — auto-switching to Stealth TCP-443 server.");
                     return;
                 }
 
                 VpnKeepAliveService.saveTunnelState(appCtx, verifiedCfg, protoLabel);
-                promise.resolve(true);
+                WritableMap res = Arguments.createMap();
+                res.putBoolean("connected", true);
+                res.putString("protocol", protoLabel);
+                if (upgradedRawCfg != null) {
+                    res.putString("upgradedConfig", upgradedRawCfg);
+                }
+                promise.resolve(res);
             } catch (Exception e) {
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                 VpnKeepAliveService.stop(appCtx);

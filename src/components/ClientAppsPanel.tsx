@@ -57,10 +57,10 @@ export const ClientAppsPanel: React.FC = () => {
 
             <div className="border-t border-slate-800 pt-4 space-y-2 text-xs text-slate-300">
               <div className="font-semibold text-slate-200">Upgraded in /mobile:</div>
-              <p className="text-slate-400">· 1-Tap WARP+ Clean-IP button with automatic UDP 4500 / 500 / 854 fallback</p>
-              <p className="text-slate-400">· Unfiltered + AdBlock DNS toggle (94.140.14.14) right on Connect screen</p>
-              <p className="text-slate-400">· IPv6 tunnel capture (fd00:10:8::2/128 + ::/0) blocks 4G dual-stack leaks</p>
-              <p className="text-slate-400">· Cloud Run Singapore mirror fallback when VPNGate is blocked in Pakistan</p>
+              <p className="text-slate-400">· Smart Protocol Mode (Auto / Stealth TCP-443 / WARP+ Dual-Stack MTU 1280 for YouTube QUIC)</p>
+              <p className="text-slate-400">· Real 2-stage YouTube media throughput &amp; Telegram latency diagnostics over TRANSPORT_VPN</p>
+              <p className="text-slate-400">· Full Dual-Stack IPv4+IPv6 tunnel capture prevents Android allowFamily IPv6 bypass leaks</p>
+              <p className="text-slate-400">· Foreground anti-kill watchdog + Cloud Run Singapore mirror fallback for Pakistan ISPs</p>
             </div>
           </div>
 

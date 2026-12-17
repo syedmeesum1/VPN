@@ -5,7 +5,7 @@ import type { DnsMode, WarpGenerateResponse, WarpPresetId } from '../types';
 const PRESET_OPTIONS: { id: WarpPresetId; label: string; portInfo: string }[] = [
   { id: 'pk-4500', label: 'Pakistan Clean IP (Port 4500)', portInfo: '188.114.96.3:4500 · Best for Jazz, Zong & PTCL' },
   { id: 'pk-500', label: 'Pakistan Alternate (Port 500)', portInfo: '188.114.97.3:500 · IKEv2 UDP bypass port' },
-  { id: 'pk-854', label: 'Anti-Throttle Edge (Port 854)', portInfo: '162.159.192.1:854 · Bypasses standard VPN filters' },
+  { id: 'pk-854', label: 'Cloudflare Assigned PoP (Port 4500)', portInfo: 'Auto-assigned 162.159.192.x:4500 · Dual-Stack QUIC Ready' },
   { id: 'pk-1701', label: '4G Mobile Fallback (Port 1701)', portInfo: '162.159.195.1:1701 · Alternate LTE carrier route' },
   { id: 'default-2408', label: 'Standard WARP (Port 2408)', portInfo: '162.159.193.10:2408 · Default fiber endpoint' },
 ];
