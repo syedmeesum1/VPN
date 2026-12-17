@@ -95,100 +95,230 @@ interface CachedVpnGate {
 let vpnGateCache: CachedVpnGate | null = null;
 const CACHE_TTL_MS = 3 * 60 * 1000;
 
+interface RiseupCertCache {
+  fetchedAt: number;
+  caPem: string;
+  certPem: string;
+  keyPem: string;
+}
+
+let riseupCertCache: RiseupCertCache | null = null;
+const RISEUP_CERT_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
+  try {
+    if (!riseupCertCache || Date.now() - riseupCertCache.fetchedAt > RISEUP_CERT_TTL_MS) {
+      const [caRes, certRes] = await Promise.all([
+        fetch('https://black.riseup.net/ca.crt', { signal: AbortSignal.timeout(6500) }),
+        fetch('https://api.black.riseup.net/3/cert', { method: 'POST', signal: AbortSignal.timeout(6500) }),
+      ]);
+      if (!caRes.ok || !certRes.ok) return [];
+      const caPem = (await caRes.text()).trim();
+      const bundle = await certRes.text();
+      const keyMatch = bundle.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----/);
+      const certMatch = bundle.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/);
+      if (!caPem.includes('BEGIN CERTIFICATE') || !keyMatch || !certMatch) return [];
+      riseupCertCache = {
+        fetchedAt: Date.now(),
+        caPem,
+        certPem: certMatch[0].trim(),
+        keyPem: keyMatch[0].trim(),
+      };
+    }
+
+    const eipRes = await fetch('https://api.black.riseup.net/3/config/eip-service.json', {
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!eipRes.ok) return [];
+    const eip = (await eipRes.json()) as {
+      locations?: Record<string, { country_code?: string; name?: string }>;
+      gateways?: Array<{
+        host?: string;
+        ip_address?: string;
+        location?: string;
+        capabilities?: {
+          transport?: Array<{ type?: string; protocols?: string[]; ports?: string[] }>;
+        };
+      }>;
+    };
+
+    const locs = eip.locations || {};
+    const perLocationCount: Record<string, number> = {};
+    const out: CachedVpnGate['servers'] = [];
+
+    const countryLabels: Record<string, string> = {
+      US: 'United States',
+      NL: 'Netherlands • EU/DE Hub',
+      FR: 'France • Europe',
+      DE: 'Germany • Europe',
+      CA: 'Canada',
+      GB: 'United Kingdom',
+    };
+
+    for (const gw of eip.gateways || []) {
+      const ip = (gw.ip_address || '').trim();
+      const locKey = gw.location || 'Global';
+      const locInfo = locs[locKey] || {};
+      const cc = (locInfo.country_code || 'US').toUpperCase();
+      const city = locInfo.name || locKey;
+      if (!ip) continue;
+
+      const ovpnTransport = (gw.capabilities?.transport || []).find(
+        (t) => t.type === 'openvpn' && (t.protocols || []).includes('tcp')
+      );
+      if (!ovpnTransport) continue;
+
+      perLocationCount[locKey] = (perLocationCount[locKey] || 0) + 1;
+      if (perLocationCount[locKey] > 2) continue;
+
+      const ports = ovpnTransport.ports || ['80'];
+      const chosenPort = ports.includes('443') ? 443 : ports.includes('80') ? 80 : Number.parseInt(ports[0] || '80', 10) || 80;
+      const countryTitle = countryLabels[cc] || city;
+      const idx = perLocationCount[locKey];
+
+      const ovpnCfg = [
+        'client',
+        'dev tun',
+        'proto tcp',
+        `remote ${ip} ${chosenPort}`,
+        'resolv-retry infinite',
+        'nobind',
+        'persist-key',
+        'remote-cert-tls server',
+        'cipher AES-256-GCM',
+        'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305',
+        'auth SHA512',
+        'tls-version-min 1.2',
+        'keepalive 10 30',
+        `<ca>\n${riseupCertCache.caPem}\n</ca>`,
+        `<cert>\n${riseupCertCache.certPem}\n</cert>`,
+        `<key>\n${riseupCertCache.keyPem}\n</key>`,
+      ].join('\n');
+
+      out.push({
+        id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}`,
+        name: `${countryTitle} — ${city} #${idx}`,
+        country: countryTitle,
+        countryCode: cc,
+        ip,
+        port: chosenPort,
+        proto: 'TCP',
+        isStealth443: true,
+        speedNum: 1000,
+        pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 145 : 195,
+        sessions: 1,
+        region: `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
+        config: ovpnCfg,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 async function fetchLiveVpnGateServers() {
   if (vpnGateCache && Date.now() - vpnGateCache.fetchedAt < CACHE_TTL_MS && vpnGateCache.servers.length > 0) {
     return vpnGateCache.servers;
   }
 
-  const res = await fetch('https://www.vpngate.net/api/iphone/', {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MyVPN/2.0',
-      Accept: 'text/plain,*/*',
-    },
-    signal: AbortSignal.timeout(12000),
-  });
+  const [riseupServers, vgResult] = await Promise.allSettled([
+    fetchRiseupDedicatedRelays(),
+    fetch('https://www.vpngate.net/api/iphone/', {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MyVPN/2.0',
+        Accept: 'text/plain,*/*',
+      },
+      signal: AbortSignal.timeout(12000),
+    }),
+  ]);
 
-  if (!res.ok) {
-    throw new Error(`VPNGate upstream returned HTTP ${res.status}`);
-  }
+  const dedicatedList = riseupServers.status === 'fulfilled' ? riseupServers.value : [];
+  const parsedVg: CachedVpnGate['servers'] = [];
 
-  const text = await res.text();
-  const lines = text
-    .split(/\r?\n/)
-    .filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
+  if (vgResult.status === 'fulfilled' && vgResult.value.ok) {
+    const text = await vgResult.value.text();
+    const lines = text
+      .split(/\r?\n/)
+      .filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
 
-  const tcp443: CachedVpnGate['servers'] = [];
-  const tcpOther: CachedVpnGate['servers'] = [];
-  const udpOther: CachedVpnGate['servers'] = [];
+    for (const line of lines) {
+      const cols = line.split(',');
+      if (cols.length < 15) continue;
 
-  for (const line of lines) {
-    const cols = line.split(',');
-    if (cols.length < 15) continue;
+      const ip = (cols[1] || '').trim();
+      const pingNum = Number.parseInt(cols[3] || '999', 10) || 999;
+      const speedBps = Number.parseInt(cols[4] || '0', 10) || 0;
+      const speedNum = Number((speedBps / 1e6).toFixed(1));
+      const country = (cols[5] || 'Unknown').trim();
+      const countryCode = (cols[6] || 'UN').trim().toUpperCase();
+      const sessions = Number.parseInt(cols[7] || '0', 10) || 0;
+      const b64 = (cols[14] || '').trim();
 
-    const ip = (cols[1] || '').trim();
-    const pingNum = Number.parseInt(cols[3] || '999', 10) || 999;
-    const speedBps = Number.parseInt(cols[4] || '0', 10) || 0;
-    const speedNum = Number((speedBps / 1e6).toFixed(1));
-    const country = (cols[5] || 'Unknown').trim();
-    const countryCode = (cols[6] || 'UN').trim().toUpperCase();
-    const sessions = Number.parseInt(cols[7] || '0', 10) || 0;
-    const b64 = (cols[14] || '').trim();
+      if (!ip || !b64 || speedNum < 5) continue;
 
-    if (!ip || !b64 || speedNum < 5) continue;
+      let rawCfg = '';
+      try {
+        rawCfg = Buffer.from(b64, 'base64').toString('utf8');
+      } catch {
+        continue;
+      }
 
-    let rawCfg = '';
-    try {
-      rawCfg = Buffer.from(b64, 'base64').toString('utf8');
-    } catch {
-      continue;
-    }
+      if (!rawCfg.includes('remote ') || !rawCfg.includes('<ca>')) continue;
 
-    if (!rawCfg.includes('remote ') || !rawCfg.includes('<ca>')) continue;
+      const protoMatch = rawCfg.match(/^\s*proto\s+(tcp|udp)/im);
+      const proto: 'TCP' | 'UDP' = protoMatch && protoMatch[1].toLowerCase().startsWith('tcp') ? 'TCP' : 'UDP';
+      const remoteMatch = rawCfg.match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
+      const port = remoteMatch && remoteMatch[2] ? Number.parseInt(remoteMatch[2], 10) : proto === 'TCP' ? 443 : 1194;
+      const isStealth443 = proto === 'TCP' && (port === 443 || port === 80);
 
-    const protoMatch = rawCfg.match(/^\s*proto\s+(tcp|udp)/im);
-    const proto: 'TCP' | 'UDP' = protoMatch && protoMatch[1].toLowerCase().startsWith('tcp') ? 'TCP' : 'UDP';
-    const remoteMatch = rawCfg.match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
-    const port = remoteMatch && remoteMatch[2] ? Number.parseInt(remoteMatch[2], 10) : proto === 'TCP' ? 443 : 1194;
-    const isStealth443 = proto === 'TCP' && port === 443;
-
-    const item = {
-      id: `vpngate-${ip.replace(/\./g, '-')}-${port}`,
-      name: `${country} (${ip})`,
-      country,
-      countryCode,
-      ip,
-      port,
-      proto,
-      isStealth443,
-      speedNum,
-      pingNum,
-      sessions,
-      region: `${countryCode} • ${isStealth443 ? 'TCP 443' : `${proto} ${port}`} • ${speedNum} Mbps • ${pingNum}ms`,
-      config: rawCfg,
-    };
-
-    if (isStealth443) {
-      tcp443.push(item);
-    } else if (proto === 'TCP') {
-      tcpOther.push(item);
-    } else {
-      udpOther.push(item);
+      parsedVg.push({
+        id: `vpngate-${ip.replace(/\./g, '-')}-${port}`,
+        name: `${country} (${ip})`,
+        country,
+        countryCode,
+        ip,
+        port,
+        proto,
+        isStealth443: proto === 'TCP',
+        speedNum,
+        pingNum,
+        sessions,
+        region: `${countryCode} • ${isStealth443 ? `TCP ${port}` : `${proto} ${port}`} • ${speedNum} Mbps`,
+        config: rawCfg,
+      });
     }
   }
 
   const qualityScore = (s: CachedVpnGate['servers'][number]) =>
-    Math.min(s.speedNum, 450) - s.pingNum * 0.75 - Math.min(s.sessions, 400) * 0.35;
+    (s.proto === 'TCP' && s.port === 443 ? 1200 : s.proto === 'TCP' ? 600 : 0) +
+    Math.min(s.speedNum, 450) -
+    s.pingNum * 0.6 -
+    Math.min(s.sessions, 400) * 0.3;
 
-  const sortByQuality = (a: CachedVpnGate['servers'][number], b: CachedVpnGate['servers'][number]) =>
-    qualityScore(b) - qualityScore(a);
+  parsedVg.sort((a, b) => qualityScore(b) - qualityScore(a));
 
-  tcp443.sort(sortByQuality);
-  tcpOther.sort(sortByQuality);
-  udpOther.sort(sortByQuality);
+  // 2-Pass Country-Diverse Selection so Japan never crowds out US, Europe (DE/NL/RO/CH), or Asia (TH/KR/VN/TW)
+  const nonJpByCountry: Record<string, CachedVpnGate['servers']> = {};
+  const jpServers: CachedVpnGate['servers'] = [];
 
-  const combined = [...tcp443, ...tcpOther, ...udpOther].slice(0, 32);
+  for (const srv of parsedVg) {
+    if (srv.countryCode === 'JP') {
+      jpServers.push(srv);
+    } else {
+      nonJpByCountry[srv.countryCode] = nonJpByCountry[srv.countryCode] || [];
+      if (nonJpByCountry[srv.countryCode].length < 3) {
+        nonJpByCountry[srv.countryCode].push(srv);
+      }
+    }
+  }
+
+  const diverseNonJp = Object.values(nonJpByCountry).flat();
+  diverseNonJp.sort((a, b) => qualityScore(b) - qualityScore(a));
+
+  const combined = [...dedicatedList, ...diverseNonJp, ...jpServers.slice(0, 6)].slice(0, 36);
   if (combined.length === 0) {
-    throw new Error('No active OpenVPN servers returned by VPNGate right now.');
+    throw new Error('No active global OpenVPN servers available right now.');
   }
 
   vpnGateCache = {

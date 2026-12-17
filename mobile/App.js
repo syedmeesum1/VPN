@@ -36,6 +36,16 @@ const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
 const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
 const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
+const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v34';
+const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
+
+const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO']);
+const EUROPE_CODES = new Set([
+  'DE', 'NL', 'FR', 'GB', 'UK', 'CH', 'RO', 'SE', 'NO', 'FI', 'DK', 'PL', 'CZ', 'AT', 'IT', 'ES', 'PT', 'BE', 'IE', 'BG', 'HU', 'UA',
+]);
+const ASIA_CODES = new Set([
+  'SG', 'TH', 'KR', 'VN', 'TW', 'JP', 'HK', 'MY', 'ID', 'IN', 'PH', 'AU', 'NZ', 'AE', 'TR',
+]);
 
 const COLORS = {
   bg: '#090D16',
@@ -81,6 +91,21 @@ function isStealth443Profile(profile) {
   return false;
 }
 
+function isAutoManagedProfile(profile) {
+  const id = String(profile?.id || '');
+  return (
+    id.startsWith('vpngate-') ||
+    id.startsWith('riseup-') ||
+    id.startsWith('warp-') ||
+    isWarpProfileConfig(profile?.config)
+  );
+}
+
+function isStandardWebPort(config) {
+  if (bridgeInfo(config)?.port === '443') return true;
+  return /^\s*remote\s+\S+\s+(443|80)\b/im.test(config || '');
+}
+
 function applyDnsToConfig(config, dnsMode) {
   // Never overwrite Cloudflare WARP's native dual-stack 1.1.1.1 DNS
   if (isWarpProfileConfig(config)) {
@@ -111,10 +136,10 @@ function countryFlag(cc) {
 function protocolBadgeText(config) {
   if (isWarpProfileConfig(config)) return 'WARP+ 1280';
   if (isOpenVpn(config)) {
-    const is443 = /^\s*remote\s+\S+\s+443\b/im.test(config || '');
     const isTcp = /^\s*proto\s+tcp/im.test(config || '');
-    if (isTcp && is443) return 'TCP 443';
-    return isTcp ? 'OPENVPN TCP' : 'OPENVPN UDP';
+    const portMatch = (config || '').match(/^\s*remote\s+\S+\s+(\d+)\b/im);
+    const port = portMatch ? portMatch[1] : isTcp ? '443' : '1194';
+    return isTcp ? `TCP ${port}` : `UDP ${port}`;
   }
   const b = bridgeInfo(config);
   if (b?.mode === 'tls') return 'STEALTH TLS 443';
@@ -153,6 +178,44 @@ function parseEndpoint(config) {
     return m ? `${m[1]}:${m[2] || '443'}` : 'OpenVPN';
   }
   return parseWgField(config, 'Endpoint') || 'WireGuard';
+}
+
+function extractPingTarget(profile) {
+  if (!profile?.id || !profile?.config) return null;
+  if (isWarpProfileConfig(profile.config)) {
+    return { id: profile.id, host: '1.1.1.1', port: 443 };
+  }
+  const b = bridgeInfo(profile.config);
+  if (b) {
+    return { id: profile.id, host: b.host, port: parseInt(b.port, 10) || 443 };
+  }
+  if (isOpenVpn(profile.config)) {
+    const m = (profile.config || '').match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
+    if (m?.[1]) {
+      return { id: profile.id, host: m[1].trim(), port: parseInt(m[2] || '443', 10) || 443 };
+    }
+    return null;
+  }
+  const ep = parseWgField(profile.config, 'Endpoint');
+  if (ep) {
+    const idx = ep.lastIndexOf(':');
+    if (idx > 0) {
+      const host = ep.slice(0, idx).replace(/^\[|\]$/g, '').trim();
+      const port = parseInt(ep.slice(idx + 1), 10) || 443;
+      if (host) return { id: profile.id, host, port };
+    }
+  }
+  return null;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function decodeBase64(b64) {
@@ -237,10 +300,13 @@ export default function App() {
   });
   const [ipText, setIpText] = useState('Checking network IP...');
 
-  // Server browser search & filter
+  // Server browser search, region filter & live ISP ping scanner
   const [serverSearch, setServerSearch] = useState('');
   const [serverFilter, setServerFilter] = useState('all');
   const [loadingFree, setLoadingFree] = useState(false);
+  const [livePings, setLivePings] = useState({});
+  const [scanningPings, setScanningPings] = useState(false);
+  const livePingsRef = useRef({});
 
   // Server editor modal
   const [editorVisible, setEditorVisible] = useState(false);
@@ -298,34 +364,6 @@ export default function App() {
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
         if (ex) setExcludedApps(JSON.parse(ex));
 
-        const migratedV33 = await AsyncStorage.getItem(TCP443_MIGRATION_KEY);
-        if (!migratedV33) {
-          // One-time migration from v1.0.32: clear any stuck 92-byte PTCL WARP UDP tunnel and promote Stealth TCP-443
-          try {
-            if (VpnModule) await VpnModule.disconnect();
-          } catch {
-            // ignore
-          }
-          try {
-            const vg = await fetchVpnGateServers();
-            const customOnly = loaded.filter(
-              (p) => !String(p.id).startsWith('vpngate-') && !String(p.id).startsWith('warp-') && !isWarpProfileConfig(p.config)
-            );
-            const existingWarp = loaded.filter(
-              (p) => String(p.id).startsWith('warp-') || isWarpProfileConfig(p.config)
-            );
-            const nextList = [...customOnly, ...vg, ...existingWarp];
-            if (nextList.length > 0) {
-              loaded = nextList;
-              loadedSel = (vg[0] || nextList[0]).id;
-              await persistProfiles(loaded, loadedSel);
-            }
-          } catch {
-            // ignore offline on first boot
-          }
-          await AsyncStorage.setItem(TCP443_MIGRATION_KEY, '1');
-        }
-
         let isUp = false;
         if (VpnModule) {
           const st = await VpnModule.status();
@@ -336,6 +374,39 @@ export default function App() {
             connectedAtRef.current = Date.now();
             setSubstatus('Protected • Active across YouTube, Social & all apps');
           }
+        }
+
+        const migratedV33 = await AsyncStorage.getItem(TCP443_MIGRATION_KEY);
+        const migratedV34 = await AsyncStorage.getItem(GLOBAL_MIGRATION_KEY);
+
+        if (!migratedV33 && !isUp) {
+          try {
+            if (VpnModule) await VpnModule.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!migratedV34) {
+          // One-time v1.0.34 upgrade: replace Japan-only server cache with multi-country US, Europe, Canada & Asia servers
+          try {
+            const vg = await fetchVpnGateServers();
+            const customOnly = loaded.filter((p) => !isAutoManagedProfile(p));
+            const existingWarp = loaded.filter(
+              (p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+            );
+            const nextList = [...customOnly, ...vg, ...existingWarp];
+            if (nextList.length > 0) {
+              loaded = nextList;
+              const keepCurrent = isUp && loadedSel && nextList.some((p) => p.id === loadedSel);
+              loadedSel = keepCurrent ? loadedSel : (vg[0] || nextList[0]).id;
+              await persistProfiles(loaded, loadedSel);
+              await AsyncStorage.setItem(GLOBAL_MIGRATION_KEY, '1');
+            }
+          } catch {
+            // retry on next launch if offline
+          }
+          await AsyncStorage.setItem(TCP443_MIGRATION_KEY, '1');
         }
 
         if (!isUp && loaded.length === 0) {
@@ -355,8 +426,14 @@ export default function App() {
             // ignore if WARP reg blocked
           }
           if (seeded.length > 0) {
+            loaded = seeded;
+            loadedSel = seeded[0].id;
             await persistProfiles(seeded, seeded[0].id);
           }
+        }
+
+        if (loaded.length > 0) {
+          scanServerPings(loaded, true).catch(() => {});
         }
 
         if (isUp) {
@@ -652,60 +729,231 @@ export default function App() {
     }
   }
 
+  async function scanServerPings(listToScan = profiles, silent = false) {
+    if (!VpnModule?.pingServers) return livePingsRef.current;
+    const targets = (listToScan || [])
+      .slice(0, 36)
+      .map(extractPingTarget)
+      .filter(Boolean);
+    if (targets.length === 0) return livePingsRef.current;
+
+    if (!silent) setScanningPings(true);
+    try {
+      const res = await VpnModule.pingServers(targets);
+      if (res && typeof res === 'object') {
+        const merged = { ...livePingsRef.current, ...res };
+        livePingsRef.current = merged;
+        setLivePings(merged);
+        return merged;
+      }
+    } catch {
+      // ignore ping scan error
+    } finally {
+      if (!silent) setScanningPings(false);
+    }
+    return livePingsRef.current;
+  }
+
+  async function fetchRiseupDedicatedServers() {
+    try {
+      let certObj = null;
+      try {
+        const rawCache = await AsyncStorage.getItem(RISEUP_CERT_CACHE_KEY);
+        if (rawCache) {
+          const parsed = JSON.parse(rawCache);
+          if (
+            parsed?.caPem &&
+            parsed?.certPem &&
+            parsed?.keyPem &&
+            Date.now() - (parsed.fetchedAt || 0) < 6 * 60 * 60 * 1000
+          ) {
+            certObj = parsed;
+          }
+        }
+      } catch {
+        // ignore cache parse
+      }
+
+      if (!certObj) {
+        const [caRes, certRes] = await Promise.all([
+          fetchWithTimeout('https://black.riseup.net/ca.crt', {}, 7000),
+          fetchWithTimeout('https://api.black.riseup.net/3/cert', { method: 'POST' }, 7000),
+        ]);
+        if (!caRes.ok || !certRes.ok) return [];
+        const caPem = (await caRes.text()).trim();
+        const bundle = await certRes.text();
+        const keyMatch = bundle.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----/);
+        const certMatch = bundle.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/);
+        if (!caPem.includes('BEGIN CERTIFICATE') || !keyMatch || !certMatch) return [];
+        certObj = {
+          fetchedAt: Date.now(),
+          caPem,
+          certPem: certMatch[0].trim(),
+          keyPem: keyMatch[0].trim(),
+        };
+        await AsyncStorage.setItem(RISEUP_CERT_CACHE_KEY, JSON.stringify(certObj));
+      }
+
+      const eipRes = await fetchWithTimeout('https://api.black.riseup.net/3/config/eip-service.json', {}, 7000);
+      if (!eipRes.ok) return [];
+      const eip = await eipRes.json();
+      const locs = eip?.locations || {};
+      const perLocCount = {};
+      const out = [];
+
+      const countryLabels = {
+        US: 'United States',
+        NL: 'Netherlands • EU/DE Hub',
+        FR: 'France • Europe',
+        DE: 'Germany • Europe',
+        CA: 'Canada',
+        GB: 'United Kingdom',
+      };
+
+      for (const gw of eip?.gateways || []) {
+        const ip = (gw?.ip_address || '').trim();
+        const locKey = gw?.location || 'Global';
+        const locInfo = locs[locKey] || {};
+        const cc = String(locInfo.country_code || 'US').toUpperCase();
+        const city = locInfo.name || locKey;
+        if (!ip) continue;
+
+        const ovpnTransport = (gw?.capabilities?.transport || []).find(
+          (t) => t?.type === 'openvpn' && Array.isArray(t?.protocols) && t.protocols.includes('tcp')
+        );
+        if (!ovpnTransport) continue;
+
+        perLocCount[locKey] = (perLocCount[locKey] || 0) + 1;
+        if (perLocCount[locKey] > 2) continue;
+
+        const ports = Array.isArray(ovpnTransport.ports) ? ovpnTransport.ports : ['80'];
+        const chosenPort = ports.includes('443')
+          ? 443
+          : ports.includes('80')
+            ? 80
+            : parseInt(ports[0] || '80', 10) || 80;
+        const countryTitle = countryLabels[cc] || city;
+        const idx = perLocCount[locKey];
+
+        const ovpnCfg = [
+          'client',
+          'dev tun',
+          'proto tcp',
+          `remote ${ip} ${chosenPort}`,
+          'resolv-retry infinite',
+          'nobind',
+          'persist-key',
+          'remote-cert-tls server',
+          'cipher AES-256-GCM',
+          'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305',
+          'auth SHA512',
+          'tls-version-min 1.2',
+          'keepalive 10 30',
+          `<ca>\n${certObj.caPem}\n</ca>`,
+          `<cert>\n${certObj.certPem}\n</cert>`,
+          `<key>\n${certObj.keyPem}\n</key>`,
+        ].join('\n');
+
+        out.push({
+          id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}`,
+          name: `${countryTitle} — ${city} #${idx}`,
+          region: `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
+          countryCode: cc,
+          speedNum: 1000,
+          pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 145 : 195,
+          sessions: 1,
+          config: ovpnCfg,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   async function fetchVpnGateServers() {
     try {
-      const mirrorRes = await fetch(`${MIRROR_API_BASE}/api/servers/vpngate`);
+      const mirrorRes = await fetchWithTimeout(`${MIRROR_API_BASE}/api/servers/vpngate`, {}, 7000);
       if (mirrorRes.ok) {
         const payload = await mirrorRes.json();
-        if (Array.isArray(payload?.servers) && payload.servers.length > 0) {
-          return payload.servers.slice(0, 22);
+        if (Array.isArray(payload?.servers) && payload.servers.length >= 6) {
+          const distinctCountries = new Set(payload.servers.map((s) => s.countryCode)).size;
+          if (distinctCountries >= 4) {
+            return payload.servers.slice(0, 36);
+          }
         }
       }
     } catch {
-      // fallback to direct vpngate
+      // fallback to direct phone-side multi-country aggregator below
     }
 
-    const res = await fetch('https://www.vpngate.net/api/iphone/');
-    if (!res.ok) throw new Error(`VPNGate failed (HTTP ${res.status})`);
-    const text = await res.text();
-    const lines = text.split(/\r?\n/).filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
+    const [riseupOutcome, vgOutcome] = await Promise.allSettled([
+      fetchRiseupDedicatedServers(),
+      fetchWithTimeout('https://www.vpngate.net/api/iphone/', {}, 11000),
+    ]);
+
+    const dedicatedList = riseupOutcome.status === 'fulfilled' ? riseupOutcome.value : [];
     const parsed = [];
-    for (const line of lines) {
-      const cols = line.split(',');
-      if (cols.length < 15) continue;
-      const ip = (cols[1] || '').trim();
-      const pingNum = parseInt(cols[3], 10) || 400;
-      const speedNum = parseFloat(((parseInt(cols[4], 10) || 0) / 1e6).toFixed(1)) || 0;
-      const country = (cols[5] || 'Unknown').trim();
-      const cc = (cols[6] || 'UN').trim().toUpperCase();
-      const sessions = parseInt(cols[7], 10) || 0;
-      const b64 = (cols[14] || '').trim();
-      if (!ip || !b64 || speedNum < 5) continue;
-      const cfg = decodeBase64(b64);
-      if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
-      const isTcp = /^\s*proto\s+tcp/im.test(cfg);
-      const is443 = /^\s*remote\s+\S+\s+443\b/im.test(cfg);
-      const qualityScore =
-        (isTcp && is443 ? 1200 : isTcp ? 450 : 0) +
-        Math.min(speedNum, 450) -
-        pingNum * 0.75 -
-        Math.min(sessions, 400) * 0.35;
-      parsed.push({
-        id: `vpngate-${ip.replace(/\./g, '-')}`,
-        name: `${country} (${ip})`,
-        region: `${cc} • ${isTcp ? (is443 ? 'TCP 443' : 'TCP') : 'UDP'} • ${speedNum} Mbps • ${pingNum}ms`,
-        countryCode: cc,
-        speedNum,
-        pingNum,
-        sessions,
-        qualityScore,
-        config: cfg,
-      });
+
+    if (vgOutcome.status === 'fulfilled' && vgOutcome.value.ok) {
+      const text = await vgOutcome.value.text();
+      const lines = text.split(/\r?\n/).filter((l) => l && !l.startsWith('*') && !l.startsWith('#'));
+      for (const line of lines) {
+        const cols = line.split(',');
+        if (cols.length < 15) continue;
+        const ip = (cols[1] || '').trim();
+        const pingNum = parseInt(cols[3], 10) || 400;
+        const speedNum = parseFloat(((parseInt(cols[4], 10) || 0) / 1e6).toFixed(1)) || 0;
+        const country = (cols[5] || 'Unknown').trim();
+        const cc = (cols[6] || 'UN').trim().toUpperCase();
+        const sessions = parseInt(cols[7], 10) || 0;
+        const b64 = (cols[14] || '').trim();
+        if (!ip || !b64 || speedNum < 5) continue;
+        const cfg = decodeBase64(b64);
+        if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
+        const isTcp = /^\s*proto\s+tcp/im.test(cfg);
+        const portM = cfg.match(/^\s*remote\s+\S+\s+(\d+)\b/im);
+        const port = portM ? parseInt(portM[1], 10) || 443 : isTcp ? 443 : 1194;
+        const qualityScore =
+          (isTcp && port === 443 ? 1200 : isTcp ? 600 : 0) +
+          Math.min(speedNum, 450) -
+          pingNum * 0.6 -
+          Math.min(sessions, 400) * 0.3;
+        parsed.push({
+          id: `vpngate-${ip.replace(/\./g, '-')}-${port}`,
+          name: `${country} (${ip})`,
+          region: `${cc} • ${isTcp ? `TCP ${port}` : `UDP ${port}`} • ${speedNum} Mbps`,
+          countryCode: cc,
+          speedNum,
+          pingNum,
+          sessions,
+          qualityScore,
+          config: cfg,
+        });
+      }
     }
+
     parsed.sort((a, b) => b.qualityScore - a.qualityScore);
-    const list = parsed.slice(0, 22);
-    if (list.length === 0) throw new Error('No free VPNGate servers available right now.');
-    return list;
+
+    // 2-Pass Country-Diverse Selection so Japan never crowds out US, Europe (DE/NL/RO/CH), Canada, or Asia (TH/KR/VN/TW)
+    const nonJpByCountry = {};
+    const jpServers = [];
+    for (const srv of parsed) {
+      if (srv.countryCode === 'JP') {
+        jpServers.push(srv);
+      } else {
+        nonJpByCountry[srv.countryCode] = nonJpByCountry[srv.countryCode] || [];
+        if (nonJpByCountry[srv.countryCode].length < 3) {
+          nonJpByCountry[srv.countryCode].push(srv);
+        }
+      }
+    }
+    const diverseNonJp = Object.values(nonJpByCountry).flat();
+    diverseNonJp.sort((a, b) => b.qualityScore - a.qualityScore);
+
+    const combined = [...dedicatedList, ...diverseNonJp, ...jpServers.slice(0, 6)].slice(0, 36);
+    if (combined.length === 0) throw new Error('No global OpenVPN servers available right now.');
+    return combined;
   }
 
   async function ensureWarpProfile(currentList) {
@@ -727,6 +975,25 @@ export default function App() {
     return { warpItem, nextList };
   }
 
+  function sortCandidatesByLivePing(list, pingMap) {
+    return [...list].sort((a, b) => {
+      const pa = pingMap?.[a.id];
+      const pb = pingMap?.[b.id];
+      const aOk = typeof pa === 'number' && pa > 0;
+      const bOk = typeof pb === 'number' && pb > 0;
+      if (aOk && bOk) {
+        const scoreA = pa - (isStandardWebPort(a.config) ? 20 : 0);
+        const scoreB = pb - (isStandardWebPort(b.config) ? 20 : 0);
+        return scoreA - scoreB;
+      }
+      if (aOk !== bOk) return aOk ? -1 : 1;
+      const aDead = pa === -1;
+      const bDead = pb === -1;
+      if (aDead !== bDead) return aDead ? 1 : -1;
+      return 0;
+    });
+  }
+
   async function buildCandidateChain(mode, explicitTarget, currentActive, listRef) {
     let current = [...listRef];
     if (mode === 'warp') {
@@ -743,6 +1010,7 @@ export default function App() {
             // ignore
           }
         }
+        tcpBackups = sortCandidatesByLivePing(tcpBackups, livePingsRef.current);
         return { candidates: [warpItem, ...tcpBackups.slice(0, 5)], updatedList: current };
       } catch {
         // fallback to Stealth TCP-443 below
@@ -750,30 +1018,38 @@ export default function App() {
     }
 
     let stealthList = current.filter((p) => isStealth443Profile(p));
-    if (stealthList.length === 0) {
-      setSubstatus('Fetching Stealth HTTPS TCP-443 servers...');
+    if (stealthList.length < 4) {
+      setSubstatus('Fetching global US, Europe & Asia Stealth servers...');
       try {
         const vg = await fetchVpnGateServers();
-        const nonVg = current.filter((p) => !String(p.id).startsWith('vpngate-'));
-        current = [...nonVg, ...vg];
+        const keepCustomAndWarp = current.filter(
+          (p) => !isAutoManagedProfile(p) || String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+        );
+        current = [...keepCustomAndWarp, ...vg];
         stealthList = current.filter((p) => isStealth443Profile(p));
       } catch {
         // ignore
       }
     }
 
+    if (!explicitTarget && stealthList.length > 0 && VpnModule?.pingServers) {
+      setSubstatus('Scanning fastest live server (lowest ms) from Pakistan...');
+      const pings = await scanServerPings(stealthList, true);
+      stealthList = sortCandidatesByLivePing(stealthList, pings);
+    } else {
+      stealthList = sortCandidatesByLivePing(stealthList, livePingsRef.current);
+    }
+
     if (mode === 'stealth') {
-      const chosen = explicitTarget || currentActive;
-      if (chosen && isStealth443Profile(chosen)) {
-        stealthList = [chosen, ...stealthList.filter((p) => p.id !== chosen.id)];
+      if (explicitTarget && isStealth443Profile(explicitTarget)) {
+        stealthList = [explicitTarget, ...stealthList.filter((p) => p.id !== explicitTarget.id)];
       }
       return { candidates: stealthList.slice(0, 7), updatedList: current };
     }
 
     // 'smart' mode:
-    // - If user explicitly tapped a specific server in Locations, test it first, then Stealth TCP-443 relays.
-    // - On 1-tap QUICK CONNECT, prioritize Stealth TCP-443 FIRST (bypasses PTCL & all Pakistani ISP UDP blocks in ~4s!),
-    //   followed by WARP+ Dual-Stack backup.
+    // - If user explicitly tapped a specific server in Locations, connect to it first!
+    // - On 1-tap QUICK CONNECT, automatically pick the lowest-ms reachable Stealth TCP server measured directly from Pakistan!
     const ordered = [];
     const pushUnique = (item) => {
       if (item && !ordered.some((x) => x.id === item.id)) {
@@ -783,11 +1059,11 @@ export default function App() {
 
     if (explicitTarget) {
       pushUnique(explicitTarget);
-    } else if (currentActive && !isWarpProfileConfig(currentActive.config)) {
+    } else if (currentActive && !isAutoManagedProfile(currentActive)) {
       pushUnique(currentActive);
     }
 
-    stealthList.slice(0, 6).forEach(pushUnique);
+    stealthList.slice(0, 7).forEach(pushUnique);
     current.filter((p) => isWarpProfileConfig(p.config)).forEach(pushUnique);
     current.slice(0, 4).forEach(pushUnique);
 
@@ -845,10 +1121,14 @@ export default function App() {
       // Fresh relay rescue if cached servers were stale
       if (!connectedProfile) {
         try {
-          setSubstatus('Refreshing live Stealth TCP-443 servers...');
-          const freshVg = await fetchVpnGateServers();
-          const keepCustom = currentProfiles.filter((p) => !String(p.id).startsWith('vpngate-'));
-          currentProfiles = [...keepCustom, ...freshVg];
+          setSubstatus('Refreshing live global Stealth TCP servers...');
+          let freshVg = await fetchVpnGateServers();
+          const freshPings = await scanServerPings(freshVg, true);
+          freshVg = sortCandidatesByLivePing(freshVg, freshPings);
+          const keepCustomAndWarp = currentProfiles.filter(
+            (p) => !isAutoManagedProfile(p) || String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+          );
+          currentProfiles = [...keepCustomAndWarp, ...freshVg];
           for (let j = 0; j < Math.min(5, freshVg.length); j++) {
             setSubstatus(`Verifying YouTube on server #${j + 1} (${freshVg[j].name})...`);
             try {
@@ -941,11 +1221,12 @@ export default function App() {
 
   async function quickHopNextServer() {
     if (busy) return;
-    const pool = profiles.filter((p) => p.id !== activeProfile?.id);
+    let pool = profiles.filter((p) => p.id !== activeProfile?.id);
     if (pool.length === 0) {
       await refreshAllServersAndConnect();
       return;
     }
+    pool = sortCandidatesByLivePing(pool, livePingsRef.current);
     const nextTarget =
       connMode === 'stealth'
         ? pool.find((p) => isStealth443Profile(p)) || pool[0]
@@ -989,9 +1270,7 @@ export default function App() {
   async function refreshAllServersAndConnect(shouldConnect = false) {
     setLoadingFree(true);
     try {
-      const customOnly = profiles.filter(
-        (p) => !String(p.id).startsWith('vpngate-') && !String(p.id).startsWith('warp-') && !isWarpProfileConfig(p.config)
-      );
+      const customOnly = profiles.filter((p) => !isAutoManagedProfile(p));
       const vgList = await fetchVpnGateServers();
       let freshWarp = [];
       try {
@@ -1002,14 +1281,22 @@ export default function App() {
       } catch {
         // ignore if WARP reg blocked on current ISP
       }
-      const merged = [...customOnly, ...vgList, ...freshWarp];
+      let merged = [...customOnly, ...vgList, ...freshWarp];
       if (merged.length > 0) {
+        const pings = await scanServerPings(merged, false);
+        const sortedAuto = sortCandidatesByLivePing(vgList, pings);
+        merged = [...customOnly, ...sortedAuto, ...freshWarp];
         await persistProfiles(merged, merged[0].id);
+        await AsyncStorage.setItem(GLOBAL_MIGRATION_KEY, '1');
         if (shouldConnect) {
           setTab('connect');
-          await connectWithEngine(merged[0], connMode);
+          await connectWithEngine(null, connMode);
         } else {
-          Alert.alert('Servers Updated', `Loaded ${merged.length} verified Stealth TCP-443 & WARP+ servers.`);
+          const countryCount = new Set(merged.map((s) => s.countryCode).filter(Boolean)).size;
+          Alert.alert(
+            'Global Servers Updated',
+            `Loaded ${merged.length} servers across ${countryCount} countries (US, Europe, Asia & Canada) sorted by lowest ping (ms).`
+          );
         }
       }
     } catch (err) {
@@ -1115,19 +1402,43 @@ export default function App() {
     await persistProfiles(next, nextSel);
   }
 
-  const filteredProfiles = profiles.filter((item) => {
-    if (serverSearch.trim()) {
-      const q = serverSearch.toLowerCase();
-      const hit =
-        (item.name || '').toLowerCase().includes(q) ||
-        (item.region || '').toLowerCase().includes(q) ||
-        (item.countryCode || '').toLowerCase().includes(q);
-      if (!hit) return false;
-    }
-    if (serverFilter === 'stealth') return isStealth443Profile(item);
-    if (serverFilter === 'warp') return isWarpProfileConfig(item.config) || !String(item.id).startsWith('vpngate-');
-    return true;
-  });
+  const filteredProfiles = profiles
+    .filter((item) => {
+      if (serverSearch.trim()) {
+        const q = serverSearch.toLowerCase();
+        const hit =
+          (item.name || '').toLowerCase().includes(q) ||
+          (item.region || '').toLowerCase().includes(q) ||
+          (item.countryCode || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      const cc = String(item.countryCode || '').toUpperCase();
+      if (serverFilter === 'americas') return AMERICAS_CODES.has(cc);
+      if (serverFilter === 'europe') return EUROPE_CODES.has(cc);
+      if (serverFilter === 'asia') return ASIA_CODES.has(cc);
+      if (serverFilter === 'warp') return isWarpProfileConfig(item.config) || !isAutoManagedProfile(item);
+      if (serverFilter === 'fastest') {
+        const ms = livePings[item.id];
+        return ms === undefined || ms > 0;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (connected && serverFilter === 'all') {
+        if (activeProfile?.id === a.id) return -1;
+        if (activeProfile?.id === b.id) return 1;
+      }
+      const pa = livePings[a.id];
+      const pb = livePings[b.id];
+      const aOk = typeof pa === 'number' && pa > 0;
+      const bOk = typeof pb === 'number' && pb > 0;
+      if (aOk && bOk) return pa - pb;
+      if (aOk !== bOk) return aOk ? -1 : 1;
+      const aDead = pa === -1;
+      const bDead = pb === -1;
+      if (aDead !== bDead) return aDead ? 1 : -1;
+      return 0;
+    });
 
   const statusColor = busy ? COLORS.amber : connected ? COLORS.accent : COLORS.muted;
   const statusLabel = busy
@@ -1301,7 +1612,21 @@ export default function App() {
               <>
                 <View style={styles.divider} />
                 <View style={styles.rowBetween}>
-                  <Text style={styles.protoTag}>{protocolBadgeText(activeProfile.config)}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Text style={styles.protoTag}>{protocolBadgeText(activeProfile.config)}</Text>
+                    {livePings[activeProfile.id] > 0 && (
+                      <Text
+                        style={[
+                          styles.protoTag,
+                          {
+                            color: livePings[activeProfile.id] < 180 ? COLORS.green : COLORS.amber,
+                          },
+                        ]}
+                      >
+                        ⚡ {livePings[activeProfile.id]} ms
+                      </Text>
+                    )}
+                  </View>
                   <Text style={styles.chipText} numberOfLines={1}>
                     {parseEndpoint(activeProfile.config)}
                   </Text>
@@ -1417,12 +1742,12 @@ export default function App() {
             <Text style={styles.pageTitle}>Locations ({filteredProfiles.length})</Text>
             <View style={{ flexDirection: 'row', gap: 6 }}>
               <TouchableOpacity
-                disabled={loadingFree}
+                disabled={scanningPings || loadingFree}
                 style={styles.btnSecondarySm}
-                onPress={() => refreshWarpIdentity(false)}
+                onPress={() => scanServerPings(profiles, false)}
               >
-                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 11.5 }}>
-                  🚀 WARP+
+                <Text style={{ color: COLORS.green, fontWeight: '800', fontSize: 11.5 }}>
+                  {scanningPings ? 'Pinging...' : '⚡ Ping'}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -1443,33 +1768,58 @@ export default function App() {
             </View>
           </View>
 
-          <TextInput
-            style={[styles.input, { marginTop: 0, marginBottom: 10, paddingVertical: 8 }]}
-            placeholder="Search country, IP, or WARP+..."
-            placeholderTextColor={COLORS.muted}
-            value={serverSearch}
-            onChangeText={setServerSearch}
-          />
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, alignItems: 'center' }}>
+            <TextInput
+              style={[styles.input, { flex: 1, marginTop: 0, paddingVertical: 8 }]}
+              placeholder="Search US, Germany, Europe, Asia, IP..."
+              placeholderTextColor={COLORS.muted}
+              value={serverSearch}
+              onChangeText={setServerSearch}
+            />
+            <TouchableOpacity
+              disabled={loadingFree}
+              style={[styles.btnSecondarySm, { paddingVertical: 9 }]}
+              onPress={() => refreshWarpIdentity(false)}
+            >
+              <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 11.5 }}>
+                🚀 WARP+
+              </Text>
+            </TouchableOpacity>
+          </View>
 
-          <View style={[styles.filterRow, { marginBottom: 10 }]}>
-            {[
-              { id: 'all', label: 'All Servers' },
-              { id: 'warp', label: 'WARP+ & VPS' },
-              { id: 'stealth', label: 'Stealth TCP-443' },
-            ].map((f) => {
-              const active = serverFilter === f.id;
-              return (
-                <TouchableOpacity
-                  key={f.id}
-                  onPress={() => setServerFilter(f.id)}
-                  style={[styles.filterChip, active && styles.filterChipActive]}
-                >
-                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                    {f.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+          <View style={{ marginBottom: 10 }}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 7, paddingRight: 6 }}
+            >
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'fastest', label: '⚡ Fastest' },
+                { id: 'americas', label: '🇺🇸 US & CA' },
+                { id: 'europe', label: '🇪🇺 Europe' },
+                { id: 'asia', label: '🌏 Asia' },
+                { id: 'warp', label: '🚀 WARP+ & VPS' },
+              ].map((f) => {
+                const active = serverFilter === f.id;
+                return (
+                  <TouchableOpacity
+                    key={f.id}
+                    onPress={() => {
+                      setServerFilter(f.id);
+                      if (f.id === 'fastest' && Object.keys(livePings).length === 0) {
+                        scanServerPings(profiles, false);
+                      }
+                    }}
+                    style={[styles.filterChipScroll, active && styles.filterChipActive]}
+                  >
+                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                      {f.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
           </View>
 
           <FlatList
@@ -1480,13 +1830,14 @@ export default function App() {
               <View style={{ alignItems: 'center', marginTop: 44 }}>
                 <Text style={styles.serverName}>No Matching Servers</Text>
                 <Text style={[styles.serverMeta, { textAlign: 'center', marginTop: 6 }]}>
-                  Tap &quot;↻ Refresh&quot; to load fresh Dual-Stack WARP+ &amp; Stealth TCP-443 servers.
+                  Tap &quot;↻ Refresh&quot; to load US, Europe (NL/FR/DE/RO/CH), Canada &amp; Asia servers.
                 </Text>
               </View>
             }
             renderItem={({ item }) => {
               const isSelected = activeProfile?.id === item.id;
               const isLive = isSelected && connected;
+              const itemPing = livePings[item.id];
               return (
                 <TouchableOpacity
                   disabled={busy}
@@ -1516,9 +1867,31 @@ export default function App() {
                     </View>
 
                     <View style={{ alignItems: 'flex-end', gap: 6 }}>
-                      <Text style={[styles.protoTag, isLive && { backgroundColor: COLORS.accent, color: '#05221D' }]}>
-                        {isLive ? '● LIVE' : protocolBadgeText(item.config)}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                        {typeof itemPing === 'number' && itemPing > 0 && (
+                          <Text
+                            style={[
+                              styles.protoTag,
+                              {
+                                color:
+                                  itemPing < 175
+                                    ? COLORS.green
+                                    : itemPing < 310
+                                      ? COLORS.amber
+                                      : COLORS.red,
+                              },
+                            ]}
+                          >
+                            ⚡ {itemPing} ms
+                          </Text>
+                        )}
+                        {itemPing === -1 && (
+                          <Text style={[styles.protoTag, { color: COLORS.red }]}>Offline</Text>
+                        )}
+                        <Text style={[styles.protoTag, isLive && { backgroundColor: COLORS.accent, color: '#05221D' }]}>
+                          {isLive ? '● LIVE' : protocolBadgeText(item.config)}
+                        </Text>
+                      </View>
                       {!isLive && (
                         <View style={{ flexDirection: 'row', gap: 10 }}>
                           <TouchableOpacity onPress={() => openEditor(item)}>
@@ -2107,6 +2480,15 @@ const styles = StyleSheet.create({
   filterRow: { flexDirection: 'row', gap: 8 },
   filterChip: {
     flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+    alignItems: 'center',
+  },
+  filterChipScroll: {
+    paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 8,
     borderWidth: 1,

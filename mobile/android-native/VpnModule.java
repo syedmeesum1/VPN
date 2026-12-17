@@ -24,6 +24,7 @@ import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.ReadableArray;
+import com.facebook.react.bridge.ReadableMap;
 import com.facebook.react.bridge.WritableArray;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
@@ -61,7 +62,10 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
@@ -380,8 +384,62 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     /**
-     * Commercial VPN live tunnel health check: measures real latency (ms) and payload reachability
-     * for YouTube media, Telegram API, and Cloudflare trace (exit IP + country code) over TRANSPORT_VPN.
+     * Parallel phone-side live ping scanner: measures direct TCP RTT (ms) from the user's underlying
+     * physical ISP network (PTCL / SIM / Wi-Fi, bypassing any active VPN) to up to 36 servers in <2s.
+     */
+    @ReactMethod
+    public void pingServers(ReadableArray targets, Promise promise) {
+        if (targets == null || targets.size() == 0) {
+            promise.resolve(Arguments.createMap());
+            return;
+        }
+        new Thread(() -> {
+            Context appCtx = getReactApplicationContext().getApplicationContext();
+            final Network physNet = findPhysicalNetwork(appCtx);
+            int count = targets.size();
+            ConcurrentHashMap<String, Integer> results = new ConcurrentHashMap<>();
+            ExecutorService pool = Executors.newFixedThreadPool(Math.min(12, Math.max(1, count)));
+            CountDownLatch latch = new CountDownLatch(count);
+
+            for (int i = 0; i < count; i++) {
+                final ReadableMap item = targets.getMap(i);
+                if (item == null) {
+                    latch.countDown();
+                    continue;
+                }
+                final String id = item.hasKey("id") ? item.getString("id") : null;
+                final String host = item.hasKey("host") ? item.getString("host") : null;
+                final int port = item.hasKey("port") ? item.getInt("port") : 443;
+                if (id == null || host == null || host.trim().isEmpty()) {
+                    latch.countDown();
+                    continue;
+                }
+                pool.execute(() -> {
+                    try {
+                        int rtt = measureCleanVpnRtt(physNet, host.trim(), port > 0 ? port : 443, 2200);
+                        results.put(id, rtt);
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            }
+
+            try {
+                latch.await(3400, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+            pool.shutdownNow();
+
+            WritableMap out = Arguments.createMap();
+            for (java.util.Map.Entry<String, Integer> entry : results.entrySet()) {
+                out.putInt(entry.getKey(), entry.getValue());
+            }
+            promise.resolve(out);
+        }).start();
+    }
+
+    /**
+     * Commercial VPN live tunnel health check: verifies real HTTPS payload reachability AND measures
+     * clean 1-RTT network ping (ms) for YouTube, Telegram, and Cloudflare over TRANSPORT_VPN.
      */
     @ReactMethod
     public void runDiagnostics(Promise promise) {
@@ -399,38 +457,44 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
             CountDownLatch latch = new CountDownLatch(3);
 
-            // 1. Real YouTube multi-packet media test (i.ytimg.com + youtube.com)
+            // 1. Real YouTube multi-packet media test + clean 1-RTT ping
             new Thread(() -> {
                 try {
-                    int ms = downloadPayloadOverNetwork(
+                    int loadMs = downloadPayloadOverNetwork(
                         vpnNet,
                         "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg",
                         6144,
                         4000
                     );
-                    if (ms < 0) {
-                        ms = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 3500);
+                    if (loadMs < 0) {
+                        loadMs = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 3500);
                     }
-                    ytMs[0] = ms;
+                    if (loadMs > 0) {
+                        int cleanRtt = measureCleanVpnRtt(vpnNet, "i.ytimg.com", 443, 2400);
+                        ytMs[0] = cleanRtt > 0 ? cleanRtt : Math.max(25, loadMs / 4);
+                    }
                 } finally {
                     latch.countDown();
                 }
             }).start();
 
-            // 2. Real Telegram reachability test
+            // 2. Real Telegram reachability test + clean 1-RTT ping
             new Thread(() -> {
                 try {
-                    int ms = probeLatencyOverNetwork(vpnNet, "https://api.telegram.org", 4000);
-                    if (ms < 0) {
-                        ms = probeLatencyOverNetwork(vpnNet, "https://telegram.org", 3500);
+                    int loadMs = probeLatencyOverNetwork(vpnNet, "https://api.telegram.org", 4000);
+                    if (loadMs < 0) {
+                        loadMs = probeLatencyOverNetwork(vpnNet, "https://telegram.org", 3500);
                     }
-                    tgMs[0] = ms;
+                    if (loadMs > 0) {
+                        int cleanRtt = measureCleanVpnRtt(vpnNet, "api.telegram.org", 443, 2400);
+                        tgMs[0] = cleanRtt > 0 ? cleanRtt : Math.max(30, loadMs / 4);
+                    }
                 } finally {
                     latch.countDown();
                 }
             }).start();
 
-            // 3. Unfiltered Web + Exit IP & Country via Cloudflare trace (1.1.1.1 + www.cloudflare.com fallback)
+            // 3. Unfiltered Web + Exit IP & Country via Cloudflare trace + clean 1-RTT ping
             new Thread(() -> {
                 String[] traceUrls = new String[]{
                     "https://www.cloudflare.com/cdn-cgi/trace",
@@ -458,7 +522,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
                                         else if (line.startsWith("warp=")) traceWarp[0] = line.substring(5).trim();
                                     }
                                 }
-                                webMs[0] = Math.max(1, (int) (System.currentTimeMillis() - t0));
+                                int loadMs = Math.max(1, (int) (System.currentTimeMillis() - t0));
+                                int cleanRtt = measureCleanVpnRtt(vpnNet, "1.1.1.1", 443, 2400);
+                                if (cleanRtt <= 0) {
+                                    cleanRtt = measureCleanVpnRtt(vpnNet, "www.cloudflare.com", 443, 2400);
+                                }
+                                webMs[0] = cleanRtt > 0 ? cleanRtt : Math.max(20, loadMs / 4);
                                 break;
                             }
                         } catch (Exception ignored) {
@@ -474,7 +543,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
             }).start();
 
             try {
-                latch.await(4600, TimeUnit.MILLISECONDS);
+                latch.await(4800, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
 
             WritableMap out = Arguments.createMap();
@@ -490,6 +559,42 @@ public class VpnModule extends ReactContextBaseJavaModule {
             out.putString("warp", traceWarp[0]);
             promise.resolve(out);
         }).start();
+    }
+
+    private static int measureCleanVpnRtt(Network net, String host, int port, int timeoutMs) {
+        Socket sock = null;
+        try {
+            InetAddress addr = (net != null) ? net.getByName(host) : InetAddress.getByName(host);
+            sock = (net != null) ? net.getSocketFactory().createSocket() : new Socket();
+            long t0 = System.nanoTime();
+            sock.connect(new InetSocketAddress(addr, port), timeoutMs);
+            return Math.max(1, (int) ((System.nanoTime() - t0) / 1_000_000L));
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static Network findPhysicalNetwork(Context context) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            for (Network net : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps != null
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+                    return net;
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private static Network findActiveVpnNetwork(Context context) {

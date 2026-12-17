@@ -43,7 +43,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string>('warp-primary');
   const [loadingServers, setLoadingServers] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [locationFilter, setLocationFilter] = useState<'all' | 'stealth' | 'fast'>('all');
+  const [locationFilter, setLocationFilter] = useState<'all' | 'americas' | 'europe' | 'asia'>('all');
 
   const [simConnected, setSimConnected] = useState(false);
   const [simConnecting, setSimConnecting] = useState(false);
@@ -79,7 +79,9 @@ export function App() {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.servers)) {
-          setServers([warpBuiltin, ...(data.servers as VpnServerProfile[]).slice(0, 18)]);
+          const incoming = (data.servers as VpnServerProfile[]).slice(0, 30);
+          setServers([...incoming, warpBuiltin]);
+          if (incoming[0]?.id) setSelectedId(incoming[0].id);
           return;
         }
       }
@@ -137,8 +139,10 @@ export function App() {
         srv.ip.toLowerCase().includes(q);
       if (!match) return false;
     }
-    if (locationFilter === 'stealth') return srv.isStealth443;
-    if (locationFilter === 'fast') return srv.id === 'warp-primary' || srv.speedNum >= 80;
+    const cc = (srv.countryCode || '').toUpperCase();
+    if (locationFilter === 'americas') return ['US', 'CA', 'BR', 'MX'].includes(cc);
+    if (locationFilter === 'europe') return ['DE', 'NL', 'FR', 'GB', 'CH', 'RO', 'SE', 'PL', 'IT', 'ES'].includes(cc);
+    if (locationFilter === 'asia') return ['TH', 'KR', 'VN', 'TW', 'SG', 'IN', 'ID', 'JP'].includes(cc);
     return true;
   });
 
@@ -243,7 +247,7 @@ export function App() {
                   MyVPN for Android
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {release?.tagName || 'v1.0.33'} · Stealth TCP-443 &amp; OpenVPN3 Engine
+                  {release?.tagName || 'v1.0.34'} · Live Ping Scanner · Global US / EU / Asia
                 </p>
               </div>
               <span
@@ -426,19 +430,20 @@ export function App() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#090D16] border border-[#222F48]">
+                <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#090D16] border border-[#222F48]">
                   {(
                     [
-                      { id: 'all', label: 'All Relays' },
-                      { id: 'fast', label: 'WARP+ & Fast' },
-                      { id: 'stealth', label: 'TCP 443' },
+                      { id: 'all', label: 'All' },
+                      { id: 'americas', label: 'US & CA' },
+                      { id: 'europe', label: 'Europe' },
+                      { id: 'asia', label: 'Asia' },
                     ] as const
                   ).map((f) => (
                     <button
                       key={f.id}
                       type="button"
                       onClick={() => setLocationFilter(f.id)}
-                      className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         locationFilter === f.id
                           ? 'bg-[#00D2B4] text-[#05221D]'
                           : 'text-slate-400 hover:text-slate-100'
