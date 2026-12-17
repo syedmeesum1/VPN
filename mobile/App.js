@@ -27,7 +27,7 @@ import { StatusBar } from 'expo-status-bar';
 
 const { VpnModule } = NativeModules;
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.0.0';
 const GITHUB_REPO = 'syedmeesum1/VPN';
 const MIRROR_API_BASE = 'https://ais-pre-dfmlbvfto3oqzpe7ktad6y-1033730977882.asia-southeast1.run.app';
 const PROFILES_KEY = 'myvpn_profiles_v1';
@@ -242,14 +242,25 @@ export default function App() {
             connectedAtRef.current = Date.now();
           }
         }
-        // Auto-load 15 free VPNGate OpenVPN TCP servers if user only has old WARP or no servers
-        const onlyWarp = loaded.length > 0 && loaded.every((p) => String(p.id).startsWith('warp-'));
-        if (!isUp && (loaded.length === 0 || onlyWarp)) {
+        // Prefer Cloudflare WARP+ Clean-IP (WireGuard) first — never drops on YouTube & unblocks Telegram/18+
+        if (!isUp && loaded.length === 0) {
+          let seeded = [];
           try {
-            const list = await fetchVpnGateServers();
-            await persistProfiles(list, list[0].id);
+            if (VpnModule?.registerWarp) {
+              const warp = await VpnModule.registerWarp();
+              if (warp?.config) seeded.push(warp);
+            }
+          } catch {
+            // fallback to VPNGate
+          }
+          try {
+            const vg = await fetchVpnGateServers();
+            seeded = [...seeded, ...vg];
           } catch {
             // ignore offline on startup
+          }
+          if (seeded.length > 0) {
+            await persistProfiles(seeded, seeded[0].id);
           }
         }
         if (Platform.OS === 'android' && Platform.Version >= 33) {
@@ -377,21 +388,44 @@ export default function App() {
     );
   }
 
-  async function checkForUpdates() {
+  async function checkForUpdates(manual = false) {
+    let rel = null;
     try {
       const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
         headers: { Accept: 'application/vnd.github+json' },
       });
-      if (!res.ok) return;
-      const rel = await res.json();
-      const tag = rel?.tag_name;
-      if (!tag || !isNewerVersion(tag, APP_VERSION)) return;
-      const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
-      if (apk?.browser_download_url) {
-        setUpdateInfo({ tag, url: apk.browser_download_url });
-      }
+      if (res.ok) rel = await res.json();
     } catch {
-      // ignore offline
+      // fallback to Singapore mirror below
+    }
+    if (!rel) {
+      try {
+        const mRes = await fetch(`${MIRROR_API_BASE}/api/releases/latest`);
+        if (mRes.ok) {
+          const mData = await mRes.json();
+          if (mData?.tagName && mData?.apkUrl) {
+            rel = {
+              tag_name: mData.tagName,
+              assets: [{ name: 'MyVPN.apk', browser_download_url: mData.apkUrl }],
+            };
+          }
+        }
+      } catch {
+        // ignore offline
+      }
+    }
+    if (!rel?.tag_name) {
+      if (manual) Alert.alert('Update Check', `Current version: v${APP_VERSION}. Could not reach update server.`);
+      return;
+    }
+    const tag = rel.tag_name;
+    if (!isNewerVersion(tag, APP_VERSION)) {
+      if (manual) Alert.alert('Up to Date', `You already have the latest version (v${APP_VERSION}).`);
+      return;
+    }
+    const apk = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
+    if (apk?.browser_download_url) {
+      setUpdateInfo({ tag, url: apk.browser_download_url });
     }
   }
 
@@ -533,6 +567,11 @@ export default function App() {
     await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(next));
   }
 
+  async function resetExcludedApps() {
+    setExcludedApps([]);
+    await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify([]));
+  }
+
   async function openQrScanner() {
     if (!camPerm?.granted) {
       const res = await requestCamPerm();
@@ -627,11 +666,19 @@ export default function App() {
           target = list[0];
         }
 
-        // If using a VPNGate server, auto-try up to 3 servers if one is full/unreachable
+        // Build smart candidate chain:
+        // - If VPNGate OpenVPN selected: try up to 3 VPNGate servers
+        // - If WARP+ WireGuard selected & ISP blocks UDP: auto-fallback to VPNGate TCP-443!
         const isVg = String(target.id).startsWith('vpngate-');
-        const candidates = isVg
+        const isWarpTarget = String(target.id).startsWith('warp-');
+        let candidates = isVg
           ? [target, ...currentProfiles.filter((p) => p.id !== target.id && String(p.id).startsWith('vpngate-')).slice(0, 2)]
           : [target];
+
+        if (isWarpTarget) {
+          const vgBackups = currentProfiles.filter((p) => String(p.id).startsWith('vpngate-')).slice(0, 2);
+          candidates = [target, ...vgBackups];
+        }
 
         let lastErr = null;
         let connectedProfile = null;
@@ -646,6 +693,17 @@ export default function App() {
             break;
           } catch (e) {
             lastErr = e;
+          }
+        }
+        if (!connectedProfile && isWarpTarget) {
+          try {
+            setSubstatus('UDP blocked on this Wi-Fi — switching to TCP-443...');
+            const vgList = await fetchVpnGateServers();
+            currentProfiles = [target, ...vgList.slice(0, 12)];
+            await VpnModule.connect(applyDnsToConfig(vgList[0].config, dnsMode), excludedApps);
+            connectedProfile = vgList[0];
+          } catch (e2) {
+            lastErr = e2;
           }
         }
         if (!connectedProfile) throw lastErr || new Error('Failed to connect.');
@@ -731,7 +789,14 @@ export default function App() {
       <View style={styles.header}>
         <View style={styles.brand}>
           <Image source={require('./assets/icon.png')} style={styles.logo} />
-          <Text style={styles.brandText}>MyVPN</Text>
+          <View>
+            <Text style={styles.brandText}>MyVPN</Text>
+            <TouchableOpacity onPress={() => checkForUpdates(true)} activeOpacity={0.7}>
+              <Text style={{ color: COLORS.muted, fontSize: 10, fontFamily: 'monospace' }}>
+                v{APP_VERSION} • Check Update ↻
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
         <View style={[styles.pill, { borderColor: statusColor }]}>
           <View style={[styles.dot, { backgroundColor: statusColor }]} />
@@ -811,13 +876,60 @@ export default function App() {
             >
               <View style={{ flex: 1, paddingRight: 10 }}>
                 <Text style={[styles.serverName, { color: COLORS.amber, fontSize: 13.5 }]}>
-                  Keep VPN Active in YouTube &amp; All Apps
+                  Step 1: Disable Battery Saver for MyVPN
                 </Text>
                 <Text style={styles.serverMeta}>
-                  Tap here &amp; select &quot;Allow&quot; so phone battery saver never turns off VPN in background
+                  Tap here &amp; select &quot;Allow / Unrestricted&quot; so YouTube never pauses VPN
                 </Text>
               </View>
-              <Text style={{ color: COLORS.amber, fontWeight: '700', fontSize: 12 }}>Fix ›</Text>
+              <Text style={{ color: COLORS.amber, fontWeight: '700', fontSize: 12 }}>Allow ›</Text>
+            </TouchableOpacity>
+          )}
+
+          {!connected && activeProfile && String(activeProfile.id).startsWith('vpngate-') && (
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                { marginBottom: 12, borderColor: COLORS.accent, backgroundColor: 'rgba(0,210,180,0.08)' },
+              ]}
+              onPress={addWarpCleanServer}
+              disabled={loadingFree}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={[styles.serverName, { color: COLORS.accent, fontSize: 13.5 }]}>
+                  ⚡ Switch to WARP+ (Best for YouTube, Telegram &amp; 18+)
+                </Text>
+                <Text style={styles.serverMeta}>
+                  Free volunteer OpenVPN servers can drop heavy YouTube video. Tap for fast non-stop WARP+!
+                </Text>
+              </View>
+              <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12 }}>
+                {loadingFree ? '...' : 'Use ›'}
+              </Text>
+            </TouchableOpacity>
+          )}
+
+          {excludedApps.length > 0 && (
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                { marginBottom: 12, borderColor: COLORS.amber, backgroundColor: 'rgba(251,191,36,0.10)' },
+              ]}
+              onPress={resetExcludedApps}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={[styles.serverName, { color: COLORS.amber, fontSize: 13.5 }]}>
+                  ⚠️ {excludedApps.length} App(s) VPN Se Bahar Hain (Split Tunneling)
+                </Text>
+                <Text style={styles.serverMeta}>
+                  Tap here to reset so YouTube, Telegram, Chrome &amp; ALL apps use VPN
+                </Text>
+              </View>
+              <Text style={{ color: COLORS.amber, fontWeight: '700', fontSize: 12 }}>Reset ›</Text>
             </TouchableOpacity>
           )}
 
@@ -922,15 +1034,29 @@ export default function App() {
 
           <TouchableOpacity
             style={[styles.card, styles.rowBetween, { marginTop: 12 }]}
+            onPress={() => VpnModule?.openVpnSettings && VpnModule.openVpnSettings()}
+            activeOpacity={0.8}
+          >
+            <View style={{ flex: 1, paddingRight: 10 }}>
+              <Text style={styles.serverName}>Always-On VPN Lock (Phone Settings)</Text>
+              <Text style={styles.serverMeta}>
+                Infinix / Tecno / Xiaomi / Vivo me MyVPN ⚙️ khol kar &quot;Always-on VPN&quot; ON karein
+              </Text>
+            </View>
+            <Text style={styles.switchText}>Open ›</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.card, styles.rowBetween, { marginTop: 12 }]}
             onPress={openSplitTunnel}
             activeOpacity={0.8}
           >
             <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Split Tunneling</Text>
+              <Text style={styles.serverName}>Split Tunneling (App Bypass)</Text>
               <Text style={styles.serverMeta}>
                 {excludedApps.length === 0
-                  ? 'All apps use VPN (tap to bypass specific apps)'
-                  : `${excludedApps.length} app(s) bypassing VPN`}
+                  ? 'Default: YouTube, Telegram, Chrome & ALL apps use VPN'
+                  : `${excludedApps.length} app(s) kept OUTSIDE VPN (tap to edit or reset)`}
               </Text>
             </View>
             <Text style={styles.switchText}>Configure ›</Text>
@@ -1078,16 +1204,26 @@ export default function App() {
       {/* Split Tunneling Modal */}
       <Modal visible={splitVisible} transparent animationType="slide">
         <View style={styles.modalBackdrop}>
-          <View style={[styles.modal, { maxHeight: '80%' }]}>
-            <View style={[styles.rowBetween, { marginBottom: 10 }]}>
+          <View style={[styles.modal, { maxHeight: '82%' }]}>
+            <View style={[styles.rowBetween, { marginBottom: 8 }]}>
               <Text style={styles.pageTitle}>Split Tunneling</Text>
               <TouchableOpacity onPress={() => setSplitVisible(false)}>
                 <Text style={{ color: COLORS.accent, fontWeight: '700' }}>Done</Text>
               </TouchableOpacity>
             </View>
-            <Text style={[styles.serverMeta, { marginBottom: 8 }]}>
-              Toggle ON apps that should bypass the VPN (reconnect to apply).
+            <Text style={[styles.serverMeta, { marginBottom: 8, lineHeight: 17 }]}>
+              Default me YouTube, Telegram, Chrome aur SARI apps VPN pe chalti hain. Yahan sirf wo apps ON karein jinhe VPN se BAHAR (normal internet pe) rakhna ho — jaise Banking / JazzCash / EasyPaisa.
             </Text>
+            {excludedApps.length > 0 && (
+              <TouchableOpacity
+                style={[styles.btnSecondary, { marginBottom: 10, borderColor: COLORS.accent }]}
+                onPress={resetExcludedApps}
+              >
+                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12, textAlign: 'center' }}>
+                  ✓ Reset: Sab Apps VPN Pe Chalayein ({excludedApps.length} excluded)
+                </Text>
+              </TouchableOpacity>
+            )}
             <TextInput
               style={[styles.input, { marginTop: 0, marginBottom: 10 }]}
               placeholder="Search apps..."

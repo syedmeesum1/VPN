@@ -55,9 +55,11 @@ module.exports = function withWireGuard(config) {
     return cfg;
   });
 
-  // 4. Add FileProvider, <queries>, and our own VpnKeepAliveService (without touching external AAR services)
+  // 4. Add FileProvider, <queries>, VpnKeepAliveService, and single-process merge for OpenVPNService
   config = withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;
+    manifest.$ = manifest.$ || {};
+    manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
 
     manifest.queries = manifest.queries || [];
     manifest.queries.push({
@@ -95,10 +97,19 @@ module.exports = function withWireGuard(config) {
       }
 
       app.service = app.service || [];
-      const keepAliveName = 'com.example.myvpn.VpnKeepAliveService';
-      const keepAliveEntry = {
+      const upsertService = (entry) => {
+        const name = entry.$['android:name'];
+        const idx = app.service.findIndex((s) => s.$?.['android:name'] === name);
+        if (idx >= 0) {
+          app.service[idx] = entry;
+        } else {
+          app.service.push(entry);
+        }
+      };
+
+      upsertService({
         $: {
-          'android:name': keepAliveName,
+          'android:name': 'com.example.myvpn.VpnKeepAliveService',
           'android:enabled': 'true',
           'android:exported': 'false',
           'android:stopWithTask': 'false',
@@ -112,13 +123,19 @@ module.exports = function withWireGuard(config) {
             },
           },
         ],
-      };
-      const idx = app.service.findIndex((s) => s.$?.['android:name'] === keepAliveName);
-      if (idx >= 0) {
-        app.service[idx] = keepAliveEntry;
-      } else {
-        app.service.push(keepAliveEntry);
-      }
+      });
+
+      // Run OpenVPNService in the main foreground-protected process instead of an isolated :openvpn
+      // subprocess that OEM battery/RAM killers terminate when YouTube opens (no child <property> tags!)
+      upsertService({
+        $: {
+          'android:name': 'com.tim.openvpn.service.OpenVPNService',
+          'android:exported': 'true',
+          'android:process': 'com.example.myvpn',
+          'android:stopWithTask': 'false',
+          'tools:replace': 'android:process',
+        },
+      });
     }
     return cfg;
   });
