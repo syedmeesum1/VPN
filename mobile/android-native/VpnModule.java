@@ -416,7 +416,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
                 pool.execute(() -> {
                     try {
-                        int rtt = measureCleanVpnRtt(physNet, host.trim(), port > 0 ? port : 443, 1250);
+                        int rtt = measureCleanVpnRtt(physNet, host.trim(), port > 0 ? port : 443, 1850);
                         results.put(id, rtt);
                     } finally {
                         latch.countDown();
@@ -425,7 +425,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
             }
 
             try {
-                latch.await(1650, TimeUnit.MILLISECONDS);
+                latch.await(2050, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
             pool.shutdownNow();
 
@@ -678,14 +678,35 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private static boolean isSlowPhysicalNetwork(Context context, int measuredRttMs) {
+        if (measuredRttMs >= 420) return true;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network phys = findPhysicalNetwork(context);
+            if (phys == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(phys);
+            if (caps != null) {
+                int downKbps = caps.getLinkDownstreamBandwidthKbps();
+                if (downKbps > 0 && downKbps < 1500) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     /**
-     * Fast Parallel Real YouTube Verification over TRANSPORT_VPN (~500-900ms):
-     * Concurrently races i.ytimg.com multi-packet media download and youtube.com/generate_204
-     * as soon as TRANSPORT_VPN registers, resolving the instant either probe succeeds.
+     * Fast & Low-Bandwidth Parallel YouTube Verification over TRANSPORT_VPN:
+     * Concurrently races lightweight 0-byte HTTP 204 probes and small YouTube media headers,
+     * adapting payload size & timeout automatically when the user's physical internet is slow.
      */
-    private static boolean verifyTunnelInternet(Context appCtx, long maxWaitMs) throws InterruptedException {
+    private static boolean verifyTunnelInternet(Context appCtx, long maxWaitMs, boolean slowLink) throws InterruptedException {
         long deadline = System.currentTimeMillis() + maxWaitMs;
-        Thread.sleep(100);
+        Thread.sleep(90);
+        final int probeTimeout = slowLink ? 3600 : 2300;
+        final int minMediaBytes = slowLink ? 1024 : 2048;
+
         while (System.currentTimeMillis() < deadline) {
             final Network vpnNet = findActiveVpnNetwork(appCtx);
             if (vpnNet == null) {
@@ -694,48 +715,62 @@ public class VpnModule extends ReactContextBaseJavaModule {
             }
 
             final boolean[] passed = new boolean[]{false};
-            final CountDownLatch firstSuccessOrBothDone = new CountDownLatch(1);
-            final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(2);
+            final CountDownLatch firstSuccessOrAllDone = new CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(3);
 
             new Thread(() -> {
                 try {
                     int ms = downloadPayloadOverNetwork(
                         vpnNet,
                         "https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg",
-                        2048,
-                        2400
+                        minMediaBytes,
+                        probeTimeout
                     );
                     if (ms > 0) {
                         passed[0] = true;
-                        firstSuccessOrBothDone.countDown();
+                        firstSuccessOrAllDone.countDown();
                     }
                 } finally {
                     if (remaining.decrementAndGet() == 0) {
-                        firstSuccessOrBothDone.countDown();
+                        firstSuccessOrAllDone.countDown();
                     }
                 }
             }).start();
 
             new Thread(() -> {
                 try {
-                    int ms = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 2200);
+                    int ms = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", probeTimeout);
                     if (ms > 0) {
                         passed[0] = true;
-                        firstSuccessOrBothDone.countDown();
+                        firstSuccessOrAllDone.countDown();
                     }
                 } finally {
                     if (remaining.decrementAndGet() == 0) {
-                        firstSuccessOrBothDone.countDown();
+                        firstSuccessOrAllDone.countDown();
                     }
                 }
             }).start();
 
-            long waitSlice = Math.max(250L, Math.min(2500L, deadline - System.currentTimeMillis()));
-            firstSuccessOrBothDone.await(waitSlice, TimeUnit.MILLISECONDS);
+            new Thread(() -> {
+                try {
+                    int ms = probeLatencyOverNetwork(vpnNet, "https://www.gstatic.com/generate_204", probeTimeout);
+                    if (ms > 0) {
+                        passed[0] = true;
+                        firstSuccessOrAllDone.countDown();
+                    }
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        firstSuccessOrAllDone.countDown();
+                    }
+                }
+            }).start();
+
+            long waitSlice = Math.max(250L, Math.min((long) probeTimeout + 200L, deadline - System.currentTimeMillis()));
+            firstSuccessOrAllDone.await(waitSlice, TimeUnit.MILLISECONDS);
             if (passed[0]) {
                 return true;
             }
-            Thread.sleep(160);
+            Thread.sleep(150);
         }
         return false;
     }
@@ -965,16 +1000,23 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private static String ensureOvpnDnsStatic(String cfg) {
         StringBuilder sb = new StringBuilder();
         boolean hasDns = false;
-        boolean hasKeepalive = false;
         String legacyCipher = null;
         boolean isTcp = cfg.toLowerCase().contains("proto tcp");
 
         for (String line : cfg.split("\\r?\\n")) {
             String trimmed = line.trim();
             String lower = trimmed.toLowerCase();
+            // Strip aggressive volunteer ping/keepalive/mtu lines that cause disconnects or fragmentation on slow internet
             if (lower.equals("block-ipv6")
                     || lower.startsWith("inactive ")
+                    || lower.startsWith("ping ")
                     || lower.startsWith("ping-exit ")
+                    || lower.startsWith("ping-restart ")
+                    || lower.startsWith("keepalive ")
+                    || lower.startsWith("tun-mtu ")
+                    || lower.startsWith("link-mtu ")
+                    || lower.startsWith("mssfix")
+                    || lower.startsWith("socket-flags ")
                     || lower.startsWith("data-ciphers ")
                     || lower.startsWith("data-ciphers-fallback ")
                     || (isTcp && lower.startsWith("explicit-exit-notify"))) {
@@ -984,47 +1026,55 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 continue;
             }
             if (lower.startsWith("dhcp-option dns")) hasDns = true;
-            if (lower.startsWith("keepalive ") || lower.startsWith("ping ")) hasKeepalive = true;
             if (lower.startsWith("cipher ") && trimmed.length() > 7) {
                 legacyCipher = trimmed.substring(7).trim();
             }
             sb.append(line).append("\n");
         }
 
-        // Broaden cipher negotiation so both modern GCM and VPNGate's AES-128-CBC negotiate cleanly
+        // Broaden cipher negotiation (CHACHA20-POLY1305 & AES-GCM included for low-CPU fast mobile throughput)
         String ciph = (legacyCipher != null && !legacyCipher.isEmpty()) ? legacyCipher : "AES-128-CBC";
-        String dc = "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC:AES-256-CBC";
+        String dc = "CHACHA20-POLY1305:AES-128-GCM:AES-256-GCM:AES-128-CBC:AES-256-CBC";
         if (!dc.toUpperCase().contains(ciph.toUpperCase())) {
             dc = dc + ":" + ciph;
         }
         sb.append("data-ciphers ").append(dc).append("\n");
         sb.append("data-ciphers-fallback ").append(ciph).append("\n");
 
+        // Slow-Network & Weak-Signal Resilience:
+        // 1. tun-mtu 1360 avoids 2-segment TCP splitting on 3G/4G SIM (1420 MTU) and PTCL PPPoE (1480 MTU)
+        // 2. TCP_NODELAY flushes WhatsApp/Telegram/DNS packets immediately without 200ms Nagle delay
+        // 3. keepalive 15 75 keeps mobile CGNAT alive while surviving up to 75s of slow-upload bufferbloat
+        sb.append("tun-mtu 1360\n");
+        if (isTcp) {
+            sb.append("socket-flags TCP_NODELAY\n");
+        }
+        sb.append("keepalive 15 75\n");
+
         if (!hasDns) {
             sb.append("dhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n");
-        }
-        if (!hasKeepalive) {
-            sb.append("keepalive 10 60\n");
         }
         return sb.toString();
     }
 
-    private boolean isTcpReachable(Context appCtx, String cfg) {
+    private int measureTcpReachableMs(Context appCtx, String cfg, int timeoutMs) {
         Socket s = null;
         try {
             java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("(?im)^\\s*remote\\s+([^\\s]+)(?:\\s+(\\d+))?")
                 .matcher(cfg);
-            if (!m.find()) return true;
+            if (!m.find()) return 120;
             String host = m.group(1);
             int port = m.group(2) != null ? Integer.parseInt(m.group(2)) : 443;
             Network physNet = findPhysicalNetwork(appCtx);
             InetAddress addr = physNet != null ? physNet.getByName(host) : InetAddress.getByName(host);
             s = physNet != null ? physNet.getSocketFactory().createSocket() : new Socket();
-            s.connect(new InetSocketAddress(addr, port), 1400);
-            return true;
+            try { s.setTcpNoDelay(true); } catch (Exception ignored) {}
+            long t0 = System.nanoTime();
+            s.connect(new InetSocketAddress(addr, port), timeoutMs);
+            return Math.max(1, (int) ((System.nanoTime() - t0) / 1_000_000L));
         } catch (Exception e) {
-            return false;
+            return -1;
         } finally {
             if (s != null) {
                 try { s.close(); } catch (Exception ignored) {}
@@ -1301,6 +1351,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 out = out.replaceAll("(?im)^(\\s*AllowedIPs\\s*=\\s*0\\.0\\.0\\.0/0)\\s*$", "$1, ::/0");
             }
         }
+        // Keep mobile SIM CGNAT UDP mappings alive across idle gaps on slow 3G/4G signals
+        if (!out.matches("(?ims).*^\\s*PersistentKeepalive\\s*=.*") && out.matches("(?ims).*\\[Peer\\].*")) {
+            out = out.trim() + "\nPersistentKeepalive = 20\n";
+        }
         return out;
     }
 
@@ -1312,27 +1366,37 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     return true;
                 }
             } catch (Exception ignored) {}
-            Thread.sleep(180);
+            Thread.sleep(160);
         }
         return false;
     }
 
     /**
-     * Fast WireGuard transport payload verifier that catches PTCL's 92-byte DPI blackhole
-     * (where Message Type 2 Handshake = 92 B arrives, but Type 4 Transport Data is 100% dropped).
+     * Low-bandwidth & fast WireGuard transport verifier that catches PTCL's 92-byte DPI blackhole
+     * while working cleanly even on slow 64-200 Kbps cellular connections (no heavy 10KB image required).
      */
     private boolean verifyWgTransportFast(Context appCtx, long maxWaitMs) throws InterruptedException {
         long start = System.currentTimeMillis();
         long deadline = start + maxWaitMs;
-        Thread.sleep(250);
+        Thread.sleep(180);
         while (System.currentTimeMillis() < deadline) {
             Network vpnNet = findActiveVpnNetwork(appCtx);
             if (vpnNet != null) {
+                int genMs = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 2600);
+                if (genMs > 0) {
+                    try {
+                        if (getBackend(appCtx).getStatistics(sharedTunnel).totalRx() > 320L) {
+                            return true;
+                        }
+                    } catch (Exception ignored) {
+                        return true;
+                    }
+                }
                 int ytMs = downloadPayloadOverNetwork(
                     vpnNet,
-                    "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
-                    10240,
-                    2400
+                    "https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg",
+                    1536,
+                    2600
                 );
                 if (ytMs > 0) {
                     return true;
@@ -1340,13 +1404,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 try {
                     long rxNow = getBackend(appCtx).getStatistics(sharedTunnel).totalRx();
                     // If an outbound HTTPS probe ran for >=1.6s and totalRx is still <= 300 B (stuck at 92 B handshake),
-                    // the ISP DPI is dropping WireGuard Type 4 transport frames — fail fast to TCP-443!
-                    if (System.currentTimeMillis() - start >= 1600L && rxNow <= 300L) {
+                    // the ISP DPI is dropping WireGuard Type 4 transport frames — fail fast to TCP!
+                    if (System.currentTimeMillis() - start >= 1650L && rxNow <= 300L) {
                         return false;
                     }
                 } catch (Exception ignored) {}
             }
-            Thread.sleep(220);
+            Thread.sleep(180);
         }
         return false;
     }
@@ -1368,10 +1432,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     stopWgTcpBridge();
                     try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
 
-                    if (!isTcpReachable(appCtx, cfg)) {
+                    int preTcpRtt = measureTcpReachableMs(appCtx, cfg, 2200);
+                    if (preTcpRtt < 0) {
                         promise.reject("UNREACHABLE", "Server TCP port unreachable — trying next server.");
                         return;
                     }
+                    boolean slowLink = isSlowPhysicalNetwork(appCtx, preTcpRtt);
                     boolean useAdblockDns = cfg.contains("94.140.14.14");
                     String preparedOvpn = ensureOvpnDnsStatic(cfg);
                     VpnKeepAliveService.start(appCtx, "Stealth OpenVPN TCP");
@@ -1381,7 +1447,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     MyOpenVpnService.startTunnel(appCtx, preparedOvpn, excluded, useAdblockDns);
 
                     boolean tunUp = false;
-                    long deadline = System.currentTimeMillis() + 6800L;
+                    long ovpnWaitMs = slowLink ? 10800L : 6800L;
+                    long deadline = System.currentTimeMillis() + ovpnWaitMs;
                     while (System.currentTimeMillis() < deadline) {
                         if (MyOpenVpnService.isConnected()) {
                             tunUp = true;
@@ -1398,7 +1465,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                         Thread.sleep(100);
                     }
 
-                    if (tunUp && verifyTunnelInternet(appCtx, 3800L)) {
+                    long verifyWaitMs = slowLink ? 6200L : 3800L;
+                    if (tunUp && verifyTunnelInternet(appCtx, verifyWaitMs, slowLink)) {
                         VpnKeepAliveService.saveTunnelState(appCtx, cfg, "Stealth OpenVPN TCP");
                         WritableMap res = Arguments.createMap();
                         res.putBoolean("connected", true);

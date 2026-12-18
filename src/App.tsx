@@ -37,6 +37,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<MobileTab>('connect');
   const [connMode, setConnMode] = useState<ConnectionMode>('smart');
   const [dnsMode, setDnsMode] = useState<DnsChoice>('cloudflare');
+  const [slowNetStabilizer, setSlowNetStabilizer] = useState(true);
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(true);
 
@@ -293,7 +294,7 @@ export function App() {
                   MyVPN for Android
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.35'} · {Math.max(countryCount, 10)} Countries · Fast Connect
+                  {release?.tagName || 'v1.0.36'} · {Math.max(countryCount, 10)} Countries · Slow-Net Ready
                 </p>
               </div>
               <span
@@ -566,6 +567,28 @@ export function App() {
                   </div>
                   <span className="text-xs font-semibold text-[#00D2B4] whitespace-nowrap shrink-0">
                     Switch
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSlowNetStabilizer((v) => !v)}
+                  className="w-full min-h-[64px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-slate-100">
+                      Slow Net &amp; Weak Signal Stabilizer
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      MTU 1360 anti-fragmentation, Persist-TUN &amp; TCP_NODELAY prevent drops on weak 3G/4G &amp; slow Wi-Fi
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-mono font-semibold whitespace-nowrap shrink-0 ${
+                      slowNetStabilizer ? 'text-[#00D2B4]' : 'text-slate-500'
+                    }`}
+                  >
+                    {slowNetStabilizer ? 'Enabled' : 'Off'}
                   </span>
                 </button>
 

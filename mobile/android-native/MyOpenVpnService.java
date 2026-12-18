@@ -191,8 +191,10 @@ public class MyOpenVpnService extends VpnService {
             cfg.setCompressionMode("asym");
             cfg.setGoogleDnsFallback(true);
             cfg.setSynchronousDnsLookup(false);
-            cfg.setConnTimeout(6);
-            cfg.setTunPersist(false);
+            // 10s ceiling costs 0ms on fast links (which finish in ~1-2s) while letting 1-bar 3G / slow Wi-Fi complete TLS
+            cfg.setConnTimeout(10);
+            // Persist-TUN keeps active WhatsApp/Telegram/YouTube sockets alive across brief slow-network packet stalls
+            cfg.setTunPersist(true);
             cfg.setRetryOnAuthFailed(false);
             if (!cfgText.contains("<cert>")) {
                 cfg.setDisableClientCert(true);
@@ -241,7 +243,7 @@ public class MyOpenVpnService extends VpnService {
         private final boolean useAdblockDns;
 
         private Builder builder;
-        private int mtu = 1500;
+        private int mtu = 1360;
         private boolean hasIpv4 = false;
         private boolean hasIpv6 = false;
         private boolean rerouteIpv4 = false;
@@ -268,7 +270,7 @@ public class MyOpenVpnService extends VpnService {
         @Override
         public boolean tun_builder_new() {
             builder = new Builder();
-            mtu = 1500;
+            mtu = 1360;
             hasIpv4 = false;
             hasIpv6 = false;
             rerouteIpv4 = false;
@@ -392,7 +394,8 @@ public class MyOpenVpnService extends VpnService {
             if (builder == null || gen != sessionGeneration) return -1;
             try {
                 builder.setSession("MyVPN");
-                builder.setMtu(Math.max(1280, Math.min(mtu, 1500)));
+                // Clamp TUN MTU to 1280..1380 so encrypted OpenVPN TCP frames never split into 2 segments on SIM/PPPoE
+                builder.setMtu(Math.max(1280, Math.min(mtu, 1380)));
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     builder.setMetered(false);
                 }

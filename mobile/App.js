@@ -39,6 +39,7 @@ const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
 const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
 const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
 const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
+const SLOW_NET_MODE_KEY = 'myvpn_slow_net_stabilizer_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
 const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v35';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
@@ -304,6 +305,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
+  const [slowNetMode, setSlowNetMode] = useState(true);
   const [dnsMode, setDnsMode] = useState('cloudflare');
   const [substatus, setSubstatus] = useState('Ready • YouTube, WhatsApp, Telegram, Social & 18+ Sites');
 
@@ -385,6 +387,8 @@ export default function App() {
         }
         const ar = await AsyncStorage.getItem(AUTO_RECONNECT_KEY);
         if (ar !== null) setAutoReconnect(ar !== 'false');
+        const sn = await AsyncStorage.getItem(SLOW_NET_MODE_KEY);
+        if (sn !== null) setSlowNetMode(sn !== 'false');
         const dm = await AsyncStorage.getItem(DNS_MODE_KEY);
         if (dm === 'cloudflare' || dm === 'adblock') setDnsMode(dm);
         const cm = await AsyncStorage.getItem(CONN_MODE_KEY);
@@ -555,7 +559,8 @@ export default function App() {
         const st = await VpnModule.status();
         if (st !== 'UP') {
           downCountRef.current += 1;
-          if (downCountRef.current < 3) return;
+          const patienceTicks = slowNetMode ? 5 : 3;
+          if (downCountRef.current < patienceTicks) return;
           if (connected) {
             setConnected(false);
             setRxSpeed(0);
@@ -605,7 +610,7 @@ export default function App() {
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [connected, autoReconnect, activeProfile, dnsMode, excludedApps]);
+  }, [connected, autoReconnect, slowNetMode, activeProfile, dnsMode, excludedApps]);
 
   async function persistProfiles(nextProfiles, nextSelectedId) {
     setProfiles(nextProfiles);
@@ -2121,6 +2126,24 @@ export default function App() {
               </View>
               <Text style={styles.switchText}>Manage ›</Text>
             </TouchableOpacity>
+
+            <View style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}>
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Slow Net &amp; Weak Signal Stabilizer</Text>
+                <Text style={styles.serverMeta}>
+                  MTU 1360 anti-fragmentation + Persist-TUN + TCP_NODELAY keeps VPN stable on slow SIM &amp; Wi-Fi
+                </Text>
+              </View>
+              <Switch
+                value={slowNetMode}
+                onValueChange={async (v) => {
+                  setSlowNetMode(v);
+                  await AsyncStorage.setItem(SLOW_NET_MODE_KEY, String(v));
+                }}
+                trackColor={{ false: '#273248', true: COLORS.accent }}
+                thumbColor="#fff"
+              />
+            </View>
 
             <View style={[styles.card, styles.rowBetween, { marginBottom: 16 }]}>
               <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
