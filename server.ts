@@ -148,7 +148,7 @@ async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
 
     const countryLabels: Record<string, string> = {
       US: 'United States',
-      NL: 'Netherlands • EU/DE Hub',
+      NL: 'Europe (NL / Germany Hub)',
       FR: 'France • Europe',
       DE: 'Germany • Europe',
       CA: 'Canada',
@@ -169,10 +169,16 @@ async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
       if (!ovpnTransport) continue;
 
       perLocationCount[locKey] = (perLocationCount[locKey] || 0) + 1;
-      if (perLocationCount[locKey] > 2) continue;
+      const limit = cc === 'NL' ? 3 : 2;
+      if (perLocationCount[locKey] > limit) continue;
 
-      const ports = ovpnTransport.ports || ['80'];
-      const chosenPort = ports.includes('443') ? 443 : ports.includes('80') ? 80 : Number.parseInt(ports[0] || '80', 10) || 80;
+      const ports = ovpnTransport.ports || ['1194'];
+      // Avoid port 80 so Pakistani ISP transparent HTTP proxies never intercept raw OpenVPN TCP handshakes
+      const chosenPort = ports.includes('443')
+        ? 443
+        : ports.includes('1194')
+          ? 1194
+          : Number.parseInt(ports.find((p) => p !== '80') || '1194', 10) || 1194;
       const countryTitle = countryLabels[cc] || city;
       const idx = perLocationCount[locKey];
 
@@ -189,14 +195,14 @@ async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
         'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305',
         'auth SHA512',
         'tls-version-min 1.2',
-        'keepalive 10 30',
+        'keepalive 10 45',
         `<ca>\n${riseupCertCache.caPem}\n</ca>`,
         `<cert>\n${riseupCertCache.certPem}\n</cert>`,
         `<key>\n${riseupCertCache.keyPem}\n</key>`,
       ].join('\n');
 
       out.push({
-        id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}`,
+        id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}-${chosenPort}`,
         name: `${countryTitle} — ${city} #${idx}`,
         country: countryTitle,
         countryCode: cc,
@@ -205,9 +211,12 @@ async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
         proto: 'TCP',
         isStealth443: true,
         speedNum: 1000,
-        pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 145 : 195,
+        pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 135 : 190,
         sessions: 1,
-        region: `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
+        region:
+          cc === 'NL'
+            ? `NL / DE Germany Hub • TCP ${chosenPort} • 10 Gbps`
+            : `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
         config: ovpnCfg,
       });
     }
@@ -250,12 +259,15 @@ async function fetchLiveVpnGateServers() {
       const pingNum = Number.parseInt(cols[3] || '999', 10) || 999;
       const speedBps = Number.parseInt(cols[4] || '0', 10) || 0;
       const speedNum = Number((speedBps / 1e6).toFixed(1));
-      const country = (cols[5] || 'Unknown').trim();
+      const rawCountry = (cols[5] || 'Unknown').trim();
+      const country = rawCountry
+        .replace('Korea Republic of', 'South Korea')
+        .replace('Viet Nam', 'Vietnam');
       const countryCode = (cols[6] || 'UN').trim().toUpperCase();
       const sessions = Number.parseInt(cols[7] || '0', 10) || 0;
       const b64 = (cols[14] || '').trim();
 
-      if (!ip || !b64 || speedNum < 5) continue;
+      if (!ip || !b64 || speedNum < 2) continue;
 
       let rawCfg = '';
       try {
@@ -270,7 +282,8 @@ async function fetchLiveVpnGateServers() {
       const proto: 'TCP' | 'UDP' = protoMatch && protoMatch[1].toLowerCase().startsWith('tcp') ? 'TCP' : 'UDP';
       const remoteMatch = rawCfg.match(/^\s*remote\s+([^\s]+)(?:\s+(\d+))?/im);
       const port = remoteMatch && remoteMatch[2] ? Number.parseInt(remoteMatch[2], 10) : proto === 'TCP' ? 443 : 1194;
-      const isStealth443 = proto === 'TCP' && (port === 443 || port === 80);
+      if (port === 80) continue;
+      const isStealth443 = proto === 'TCP' && port === 443;
 
       parsedVg.push({
         id: `vpngate-${ip.replace(/\./g, '-')}-${port}`,
@@ -316,7 +329,7 @@ async function fetchLiveVpnGateServers() {
   const diverseNonJp = Object.values(nonJpByCountry).flat();
   diverseNonJp.sort((a, b) => qualityScore(b) - qualityScore(a));
 
-  const combined = [...dedicatedList, ...diverseNonJp, ...jpServers.slice(0, 6)].slice(0, 36);
+  const combined = [...dedicatedList, ...diverseNonJp, ...jpServers.slice(0, 4)].slice(0, 36);
   if (combined.length === 0) {
     throw new Error('No active global OpenVPN servers available right now.');
   }

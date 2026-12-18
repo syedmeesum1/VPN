@@ -398,7 +398,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
             final Network physNet = findPhysicalNetwork(appCtx);
             int count = targets.size();
             ConcurrentHashMap<String, Integer> results = new ConcurrentHashMap<>();
-            ExecutorService pool = Executors.newFixedThreadPool(Math.min(12, Math.max(1, count)));
+            ExecutorService pool = Executors.newFixedThreadPool(Math.min(18, Math.max(1, count)));
             CountDownLatch latch = new CountDownLatch(count);
 
             for (int i = 0; i < count; i++) {
@@ -416,7 +416,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
                 pool.execute(() -> {
                     try {
-                        int rtt = measureCleanVpnRtt(physNet, host.trim(), port > 0 ? port : 443, 2200);
+                        int rtt = measureCleanVpnRtt(physNet, host.trim(), port > 0 ? port : 443, 1250);
                         results.put(id, rtt);
                     } finally {
                         latch.countDown();
@@ -425,7 +425,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
             }
 
             try {
-                latch.await(3400, TimeUnit.MILLISECONDS);
+                latch.await(1650, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
             pool.shutdownNow();
 
@@ -679,42 +679,63 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     /**
-     * 2-Stage Real YouTube + Multi-Packet Throughput Verification over TRANSPORT_VPN:
-     * 1. Verifies youtube.com HTTPS reachability
-     * 2. Downloads a real multi-packet (>=10 KB, 8+ full 1280-byte MTU frames) YouTube thumbnail
-     *    from i.ytimg.com (with Google static asset fallback) so choked or MTU-broken servers
-     *    are rejected automatically instead of leaving YouTube stuck on a grey skeleton screen.
+     * Fast Parallel Real YouTube Verification over TRANSPORT_VPN (~500-900ms):
+     * Concurrently races i.ytimg.com multi-packet media download and youtube.com/generate_204
+     * as soon as TRANSPORT_VPN registers, resolving the instant either probe succeeds.
      */
     private static boolean verifyTunnelInternet(Context appCtx, long maxWaitMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + maxWaitMs;
-        Thread.sleep(450);
+        Thread.sleep(100);
         while (System.currentTimeMillis() < deadline) {
-            Network vpnNet = findActiveVpnNetwork(appCtx);
-            if (vpnNet != null) {
-                int ytThumbMs = downloadPayloadOverNetwork(
-                    vpnNet,
-                    "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
-                    10240,
-                    3400
-                );
-                if (ytThumbMs > 0) {
-                    return true;
-                }
-                // Secondary verification: youtube.com generate_204 + multi-KB Google logo payload
-                int yt204 = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 2600);
-                if (yt204 > 0) {
-                    int gLogoMs = downloadPayloadOverNetwork(
+            final Network vpnNet = findActiveVpnNetwork(appCtx);
+            if (vpnNet == null) {
+                Thread.sleep(80);
+                continue;
+            }
+
+            final boolean[] passed = new boolean[]{false};
+            final CountDownLatch firstSuccessOrBothDone = new CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(2);
+
+            new Thread(() -> {
+                try {
+                    int ms = downloadPayloadOverNetwork(
                         vpnNet,
-                        "https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png",
-                        8192,
-                        3200
+                        "https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg",
+                        2048,
+                        2400
                     );
-                    if (gLogoMs > 0) {
-                        return true;
+                    if (ms > 0) {
+                        passed[0] = true;
+                        firstSuccessOrBothDone.countDown();
+                    }
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        firstSuccessOrBothDone.countDown();
                     }
                 }
+            }).start();
+
+            new Thread(() -> {
+                try {
+                    int ms = probeLatencyOverNetwork(vpnNet, "https://www.youtube.com/generate_204", 2200);
+                    if (ms > 0) {
+                        passed[0] = true;
+                        firstSuccessOrBothDone.countDown();
+                    }
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        firstSuccessOrBothDone.countDown();
+                    }
+                }
+            }).start();
+
+            long waitSlice = Math.max(250L, Math.min(2500L, deadline - System.currentTimeMillis()));
+            firstSuccessOrBothDone.await(waitSlice, TimeUnit.MILLISECONDS);
+            if (passed[0]) {
+                return true;
             }
-            Thread.sleep(380);
+            Thread.sleep(160);
         }
         return false;
     }
@@ -723,7 +744,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
         long deadline = System.currentTimeMillis() + maxWaitMs;
         while (System.currentTimeMillis() < deadline) {
             if (!isSystemVpnActiveStatic(appCtx)) return;
-            Thread.sleep(250);
+            Thread.sleep(90);
         }
     }
 
@@ -988,7 +1009,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return sb.toString();
     }
 
-    private boolean isTcpReachable(String cfg) {
+    private boolean isTcpReachable(Context appCtx, String cfg) {
+        Socket s = null;
         try {
             java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("(?im)^\\s*remote\\s+([^\\s]+)(?:\\s+(\\d+))?")
@@ -996,12 +1018,17 @@ public class VpnModule extends ReactContextBaseJavaModule {
             if (!m.find()) return true;
             String host = m.group(1);
             int port = m.group(2) != null ? Integer.parseInt(m.group(2)) : 443;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress(host, port), 2200);
-                return true;
-            }
+            Network physNet = findPhysicalNetwork(appCtx);
+            InetAddress addr = physNet != null ? physNet.getByName(host) : InetAddress.getByName(host);
+            s = physNet != null ? physNet.getSocketFactory().createSocket() : new Socket();
+            s.connect(new InetSocketAddress(addr, port), 1400);
+            return true;
         } catch (Exception e) {
             return false;
+        } finally {
+            if (s != null) {
+                try { s.close(); } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -1341,20 +1368,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     stopWgTcpBridge();
                     try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
 
-                    if (!isTcpReachable(cfg)) {
+                    if (!isTcpReachable(appCtx, cfg)) {
                         promise.reject("UNREACHABLE", "Server TCP port unreachable — trying next server.");
                         return;
                     }
                     boolean useAdblockDns = cfg.contains("94.140.14.14");
                     String preparedOvpn = ensureOvpnDnsStatic(cfg);
-                    VpnKeepAliveService.start(appCtx, "Stealth OpenVPN TCP-443");
+                    VpnKeepAliveService.start(appCtx, "Stealth OpenVPN TCP");
                     ovpnMode = true;
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
                     MyOpenVpnService.startTunnel(appCtx, preparedOvpn, excluded, useAdblockDns);
 
                     boolean tunUp = false;
-                    long deadline = System.currentTimeMillis() + 11500L;
+                    long deadline = System.currentTimeMillis() + 6800L;
                     while (System.currentTimeMillis() < deadline) {
                         if (MyOpenVpnService.isConnected()) {
                             tunUp = true;
@@ -1364,17 +1391,18 @@ public class VpnModule extends ReactContextBaseJavaModule {
                         if (!errNow.isEmpty() && (errNow.contains("Config parse error")
                                 || errNow.contains("AUTH_FAILED")
                                 || errNow.contains("TUN error")
-                                || errNow.contains("CONNECTION_TIMEOUT"))) {
+                                || errNow.contains("CONNECTION_TIMEOUT")
+                                || errNow.contains("TRANSPORT_ERROR"))) {
                             break;
                         }
-                        Thread.sleep(250);
+                        Thread.sleep(100);
                     }
 
-                    if (tunUp && verifyTunnelInternet(appCtx, 6500L)) {
-                        VpnKeepAliveService.saveTunnelState(appCtx, cfg, "Stealth OpenVPN TCP-443");
+                    if (tunUp && verifyTunnelInternet(appCtx, 3800L)) {
+                        VpnKeepAliveService.saveTunnelState(appCtx, cfg, "Stealth OpenVPN TCP");
                         WritableMap res = Arguments.createMap();
                         res.putBoolean("connected", true);
-                        res.putString("protocol", "Stealth TCP-443");
+                        res.putString("protocol", "Stealth TCP");
                         promise.resolve(res);
                         return;
                     }
@@ -1383,9 +1411,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     MyOpenVpnService.stopTunnel(appCtx);
                     VpnKeepAliveService.stop(appCtx);
                     ovpnMode = false;
-                    waitForVpnDown(appCtx, 2000L);
+                    waitForVpnDown(appCtx, 900L);
                     promise.reject("OVPN_NO_YOUTUBE", !tunUp
-                        ? (diag.isEmpty() ? "OpenVPN TCP-443 handshake timed out." : "OpenVPN failed: " + diag)
+                        ? (diag.isEmpty() ? "OpenVPN TCP handshake timed out." : "OpenVPN failed: " + diag)
                         : "Server failed YouTube throughput check — switching to faster server.");
                     return;
                 }

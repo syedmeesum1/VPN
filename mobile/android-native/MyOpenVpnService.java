@@ -171,7 +171,7 @@ public class MyOpenVpnService extends VpnService {
         workerThread = null;
         if (prevThread != null && prevThread != Thread.currentThread()) {
             try {
-                prevThread.join(1200L);
+                prevThread.join(450L);
             } catch (Exception ignored) {}
         }
     }
@@ -191,7 +191,7 @@ public class MyOpenVpnService extends VpnService {
             cfg.setCompressionMode("asym");
             cfg.setGoogleDnsFallback(true);
             cfg.setSynchronousDnsLookup(false);
-            cfg.setConnTimeout(12);
+            cfg.setConnTimeout(6);
             cfg.setTunPersist(false);
             cfg.setRetryOnAuthFailed(false);
             if (!cfgText.contains("<cert>")) {

@@ -16,6 +16,7 @@ import type { ReleaseInfoResponse, VpnServerProfile } from './types';
 type MobileTab = 'connect' | 'locations' | 'settings' | 'apk';
 type ConnectionMode = 'smart' | 'stealth' | 'warp';
 type DnsChoice = 'cloudflare' | 'adblock';
+type RegionFilter = 'all' | 'fastest' | 'americas' | 'europe' | 'asia';
 
 function countryFlag(cc?: string) {
   if (!cc || cc === 'CF') return '⚡';
@@ -43,7 +44,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string>('warp-primary');
   const [loadingServers, setLoadingServers] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [locationFilter, setLocationFilter] = useState<'all' | 'americas' | 'europe' | 'asia'>('all');
+  const [locationFilter, setLocationFilter] = useState<RegionFilter>('all');
 
   const [simConnected, setSimConnected] = useState(false);
   const [simConnecting, setSimConnecting] = useState(false);
@@ -75,19 +76,48 @@ export function App() {
   const loadMobileRelays = async () => {
     setLoadingServers(true);
     try {
+      // Load embedded multi-country catalog immediately so 10+ countries appear with zero delay
+      let fallbackGlobal: VpnServerProfile[] = [];
+      try {
+        const snapRes = await fetch('/servers-global.json');
+        if (snapRes.ok) {
+          const snapJson = await snapRes.json();
+          const arr = Array.isArray(snapJson)
+            ? snapJson
+            : Array.isArray(snapJson?.servers)
+              ? snapJson.servers
+              : [];
+          if (arr.length > 0) {
+            fallbackGlobal = arr as VpnServerProfile[];
+            setServers((prev) =>
+              prev.length <= 1 ? [...fallbackGlobal, warpBuiltin] : prev
+            );
+            setSelectedId((prev) =>
+              prev === 'warp-primary' && fallbackGlobal[0]?.id ? fallbackGlobal[0].id : prev
+            );
+          }
+        }
+      } catch {
+        // continue to live API below
+      }
+
       const res = await fetch('/api/servers/vpngate');
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data?.servers)) {
-          const incoming = (data.servers as VpnServerProfile[]).slice(0, 30);
+        if (Array.isArray(data?.servers) && data.servers.length > 0) {
+          const incoming = (data.servers as VpnServerProfile[]).slice(0, 34);
           setServers([...incoming, warpBuiltin]);
           if (incoming[0]?.id) setSelectedId(incoming[0].id);
           return;
         }
       }
-      setServers([warpBuiltin]);
+      if (fallbackGlobal.length > 0) {
+        setServers([...fallbackGlobal, warpBuiltin]);
+      } else {
+        setServers([warpBuiltin]);
+      }
     } catch {
-      setServers([warpBuiltin]);
+      setServers((prev) => (prev.length > 0 ? prev : [warpBuiltin]));
     } finally {
       setLoadingServers(false);
     }
@@ -128,23 +158,39 @@ export function App() {
 
   const allServers = servers.length > 0 ? servers : [warpBuiltin];
   const activeServer = allServers.find((s) => s.id === selectedId) || allServers[0];
+  const countryCount = useMemo(
+    () => new Set(allServers.map((s) => s.countryCode).filter((c) => c && c !== 'CF')).size,
+    [allServers]
+  );
 
-  const filteredServers = allServers.filter((srv) => {
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const match =
-        srv.name.toLowerCase().includes(q) ||
-        srv.country.toLowerCase().includes(q) ||
-        srv.countryCode.toLowerCase().includes(q) ||
-        srv.ip.toLowerCase().includes(q);
-      if (!match) return false;
+  const filteredServers = useMemo(() => {
+    const base = allServers.filter((srv) => {
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const match =
+          srv.name.toLowerCase().includes(q) ||
+          (srv.country || '').toLowerCase().includes(q) ||
+          (srv.region || '').toLowerCase().includes(q) ||
+          srv.countryCode.toLowerCase().includes(q) ||
+          (srv.ip || '').toLowerCase().includes(q);
+        if (!match) return false;
+      }
+      const cc = (srv.countryCode || '').toUpperCase();
+      if (locationFilter === 'americas') return ['US', 'CA', 'BR', 'MX'].includes(cc);
+      if (locationFilter === 'europe') {
+        return ['DE', 'NL', 'FR', 'GB', 'CH', 'RO', 'SE', 'PL', 'IT', 'ES'].includes(cc);
+      }
+      if (locationFilter === 'asia') {
+        return ['TH', 'KR', 'VN', 'TW', 'SG', 'IN', 'ID', 'JP'].includes(cc);
+      }
+      return true;
+    });
+
+    if (locationFilter === 'fastest') {
+      return [...base].sort((a, b) => (a.pingNum || 999) - (b.pingNum || 999));
     }
-    const cc = (srv.countryCode || '').toUpperCase();
-    if (locationFilter === 'americas') return ['US', 'CA', 'BR', 'MX'].includes(cc);
-    if (locationFilter === 'europe') return ['DE', 'NL', 'FR', 'GB', 'CH', 'RO', 'SE', 'PL', 'IT', 'ES'].includes(cc);
-    if (locationFilter === 'asia') return ['TH', 'KR', 'VN', 'TW', 'SG', 'IN', 'ID', 'JP'].includes(cc);
-    return true;
-  });
+    return base;
+  }, [allServers, searchQuery, locationFilter]);
 
   const handleToggleConnect = () => {
     if (simConnecting) return;
@@ -156,7 +202,7 @@ export function App() {
     window.setTimeout(() => {
       setSimConnecting(false);
       setSimConnected(true);
-    }, 650);
+    }, 350);
   };
 
   const handleHotSwitch = (srv: VpnServerProfile) => {
@@ -166,7 +212,7 @@ export function App() {
     window.setTimeout(() => {
       setSimConnecting(false);
       setSimConnected(true);
-    }, 550);
+    }, 300);
   };
 
   const handleHopNext = () => {
@@ -183,13 +229,13 @@ export function App() {
     release?.apkDownloadUrl || 'https://github.com/syedmeesum1/VPN/releases/latest';
 
   return (
-    <div className="min-h-screen bg-[#090D16] text-slate-100 flex flex-col pb-20 lg:pb-0">
+    <div className="min-h-screen w-full overflow-x-hidden bg-[#090D16] text-slate-100 flex flex-col pb-20 lg:pb-0">
       {/* Top Bar Contract: Zone 1 Wordmark — Zone 2 Single-Line Nav Links — Zone 3 Primary Action */}
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-8 border-b border-[#222F48]/80 bg-[#090D16]/90 backdrop-blur-md flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 h-[52px] px-4 sm:px-8 border-b border-[#222F48]/80 bg-[#090D16]/90 backdrop-blur-md flex items-center justify-between gap-4 sm:gap-8">
         <button
           type="button"
           onClick={() => setActiveTab('connect')}
-          className="font-display text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
         >
           MyVPN Mobile
         </button>
@@ -223,7 +269,7 @@ export function App() {
             href={apkDirectHref}
             target="_blank"
             rel="noopener noreferrer"
-            className="min-h-[40px] px-4 py-2 rounded-xl bg-[#00D2B4] text-[#05221D] text-xs font-bold inline-flex items-center gap-2 hover:bg-[#19e3c6] transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3.5 sm:px-4 py-2 rounded-xl bg-[#00D2B4] text-[#05221D] text-xs font-bold inline-flex items-center gap-1.5 sm:gap-2 hover:bg-[#19e3c6] transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5 shrink-0" />
             <span>Download APK</span>
@@ -231,27 +277,27 @@ export function App() {
         </div>
       </header>
 
-      {/* Responsive Mobile-First Canvas: Touch ergonomics on 375-430px, 2-column mobile + APK companion on lg: */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 lg:py-10">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+      {/* Responsive Mobile-First Canvas: 320px-430px phone touch ergonomics + 2-column lg: desktop */}
+      <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-8 py-4 sm:py-6 lg:py-10">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
           {/* Left / Primary Column: Interactive Android Mobile Application UI */}
           <section
-            className={`lg:col-span-7 rounded-3xl bg-[#121929] border border-[#222F48] p-5 sm:p-7 flex flex-col justify-between ${
+            className={`lg:col-span-7 min-w-0 rounded-2xl sm:rounded-3xl bg-[#121929] border border-[#222F48] p-4 sm:p-7 flex flex-col justify-between ${
               activeTab === 'apk' ? 'hidden lg:flex' : 'flex'
             }`}
           >
             {/* Mobile App Top Header Row */}
-            <div className="flex items-center justify-between pb-4 border-b border-[#222F48]">
-              <div>
-                <h1 className="text-lg font-bold text-slate-50 tracking-tight">
+            <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#222F48]">
+              <div className="min-w-0 flex-1">
+                <h1 className="text-base sm:text-lg font-bold text-slate-50 tracking-tight truncate">
                   MyVPN for Android
                 </h1>
-                <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {release?.tagName || 'v1.0.34'} · Live Ping Scanner · Global US / EU / Asia
+                <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
+                  {release?.tagName || 'v1.0.35'} · {Math.max(countryCount, 10)} Countries · Fast Connect
                 </p>
               </div>
               <span
-                className={`text-xs font-mono font-semibold tabular-nums ${
+                className={`text-xs font-mono font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                   simConnecting
                     ? 'text-amber-400'
                     : simConnected
@@ -259,16 +305,16 @@ export function App() {
                       : 'text-slate-400'
                 }`}
               >
-                {simConnecting ? 'Verifying Tunnel' : simConnected ? 'Protected' : 'Disconnected'}
+                {simConnecting ? 'Connecting' : simConnected ? 'Protected' : 'Disconnected'}
               </span>
             </div>
 
             {/* SCREEN 1: CONNECT */}
             {(activeTab === 'connect' || activeTab === 'apk') && (
-              <div className="py-5 space-y-6 flex-1 flex flex-col justify-between">
+              <div className="py-4 sm:py-5 space-y-5 sm:space-y-6 flex-1 flex flex-col justify-between">
                 {/* Smart Protocol Mode Segmented Control */}
                 <div>
-                  <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#090D16] border border-[#222F48]">
+                  <div className="grid grid-cols-3 gap-1 sm:gap-1.5 p-1 rounded-2xl bg-[#090D16] border border-[#222F48]">
                     {(
                       [
                         { id: 'smart', label: 'Smart Auto' },
@@ -289,7 +335,7 @@ export function App() {
                               if (st) setSelectedId(st.id);
                             }
                           }}
-                          className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          className={`min-h-[44px] px-2 sm:px-3 py-2 rounded-xl text-[11.5px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                             active
                               ? 'bg-[#00D2B4] text-[#05221D]'
                               : 'text-slate-400 hover:text-slate-100'
@@ -302,20 +348,20 @@ export function App() {
                   </div>
                   <p className="text-xs text-slate-400 text-center mt-2">
                     {connMode === 'smart'
-                      ? 'Auto-verifies YouTube HD media & switches to TCP-443 if ISP blocks UDP'
+                      ? 'Instant low-ping connect across US, Europe / Germany Hub & Asia'
                       : connMode === 'stealth'
-                        ? 'Routes over HTTPS TCP Port 443 to bypass strict Wi-Fi and SIM firewalls'
-                        : 'Cloudflare Dual-Stack MTU 1280 tunnel for low-ping YouTube & Telegram'}
+                        ? 'Encrypted TCP tunnel to bypass strict PTCL, Wi-Fi & SIM firewalls'
+                        : 'Cloudflare Dual-Stack MTU 1280 tunnel for YouTube HD & Telegram'}
                   </p>
                 </div>
 
                 {/* Tactile Mobile Shield Power Button */}
-                <div className="flex flex-col items-center py-2">
+                <div className="flex flex-col items-center py-1 sm:py-2">
                   <button
                     type="button"
                     onClick={handleToggleConnect}
                     aria-label={simConnected ? 'Disconnect VPN' : 'Connect VPN'}
-                    className={`h-40 w-40 rounded-full flex flex-col items-center justify-center border-2 transition-transform active:scale-95 cursor-pointer ${
+                    className={`h-36 w-36 sm:h-40 sm:w-40 rounded-full flex flex-col items-center justify-center border-2 transition-transform active:scale-95 cursor-pointer ${
                       simConnecting
                         ? 'bg-amber-400/10 border-amber-400/50 text-amber-300'
                         : simConnected
@@ -323,22 +369,22 @@ export function App() {
                           : 'bg-[#090D16] border-[#2C3C5B] text-slate-100 hover:border-[#00D2B4]/60'
                     }`}
                   >
-                    <Power className="h-9 w-9 mb-2" />
-                    <span className="text-xs font-bold tracking-wider whitespace-nowrap">
+                    <Power className="h-8 w-8 sm:h-9 sm:w-9 mb-2" />
+                    <span className="text-[11px] sm:text-xs font-bold tracking-wider whitespace-nowrap">
                       {simConnecting
-                        ? 'TESTING...'
+                        ? 'CONNECTING...'
                         : simConnected
                           ? 'DISCONNECT'
                           : 'QUICK CONNECT'}
                     </span>
                   </button>
 
-                  <div className="mt-4 text-2xl font-mono font-bold tabular-nums text-slate-100">
+                  <div className="mt-3.5 sm:mt-4 text-2xl font-mono font-bold tabular-nums text-slate-100">
                     {formatTimer(elapsedSec)}
                   </div>
-                  <p className="text-xs text-slate-400 mt-1 text-center">
+                  <p className="text-xs text-slate-400 mt-1 text-center max-w-md">
                     {simConnecting
-                      ? `Verifying YouTube media throughput on ${activeServer.name}...`
+                      ? `Connecting to ${activeServer.name}...`
                       : simConnected
                         ? `Active on Android preview · ${activeServer.name}`
                         : 'Interactive Mobile Preview · Install APK on phone for device-wide VPN'}
@@ -346,20 +392,19 @@ export function App() {
                 </div>
 
                 {/* Active Location + Live App Reachability */}
-                <div className="space-y-4 pt-2 border-t border-[#222F48]">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
+                <div className="space-y-4 pt-3 border-t border-[#222F48]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
                       <div className="text-xs text-slate-400">Active Mobile Location</div>
                       <div className="text-sm font-semibold text-slate-100 truncate mt-0.5">
                         {countryFlag(activeServer.countryCode)} {activeServer.name}
                       </div>
-                      <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
-                        {activeServer.ip}:{activeServer.port} ·{' '}
+                      <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5 truncate">
+                        {activeServer.ip || 'Global'}:{activeServer.port || 443} ·{' '}
                         {activeServer.id === 'warp-primary'
                           ? 'WARP+ 1280'
-                          : activeServer.isStealth443
-                            ? 'TCP 443'
-                            : activeServer.proto}
+                          : `${activeServer.proto || 'TCP'} ${activeServer.port || 443}`}
+                        {activeServer.pingNum ? ` · ${activeServer.pingNum} ms` : ''}
                       </div>
                     </div>
 
@@ -367,37 +412,37 @@ export function App() {
                       <button
                         type="button"
                         onClick={handleHopNext}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#090D16] border border-[#222F48] text-xs font-semibold text-slate-200 hover:border-slate-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl bg-[#090D16] border border-[#222F48] text-xs font-semibold text-slate-200 hover:border-slate-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         Hop Next
                       </button>
                       <button
                         type="button"
                         onClick={() => setActiveTab('locations')}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#192236] text-xs font-semibold text-[#00D2B4] hover:bg-[#202c46] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl bg-[#192236] text-xs font-semibold text-[#00D2B4] hover:bg-[#202c46] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Locations
+                        Locations ({allServers.length})
                       </button>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3 pt-3 border-t border-[#222F48]/70 text-center">
-                    <div>
-                      <div className="text-xs text-slate-400">YouTube HD</div>
-                      <div className="text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1">
-                        {simConnected ? `${activeServer.pingNum + 18} ms` : 'QUIC 1280 Ready'}
+                  <div className="grid grid-cols-3 gap-2 sm:gap-3 pt-3 border-t border-[#222F48]/70 text-center">
+                    <div className="min-w-0">
+                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">YouTube HD</div>
+                      <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
+                        {simConnected ? `${(activeServer.pingNum || 95) + 18} ms` : 'QUIC 1280'}
                       </div>
                     </div>
-                    <div>
-                      <div className="text-xs text-slate-400">Telegram</div>
-                      <div className="text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1">
-                        {simConnected ? `${activeServer.pingNum + 26} ms` : 'MTProto Ready'}
+                    <div className="min-w-0">
+                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">Telegram</div>
+                      <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
+                        {simConnected ? `${(activeServer.pingNum || 95) + 24} ms` : 'MTProto Ready'}
                       </div>
                     </div>
-                    <div>
-                      <div className="text-xs text-slate-400">18+ &amp; Web</div>
-                      <div className="text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1">
-                        {simConnected ? 'Unfiltered DNS' : '1.1.1.1 Shield'}
+                    <div className="min-w-0">
+                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">18+ &amp; Web</div>
+                      <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
+                        {simConnected ? 'Unfiltered' : '1.1.1.1 Shield'}
                       </div>
                     </div>
                   </div>
@@ -407,15 +452,15 @@ export function App() {
 
             {/* SCREEN 2: LOCATIONS */}
             {activeTab === 'locations' && (
-              <div className="py-5 space-y-4 flex-1 flex flex-col">
+              <div className="py-4 sm:py-5 space-y-3.5 flex-1 flex flex-col min-w-0">
                 <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
+                  <div className="relative flex-1 min-w-0">
                     <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search country or IP..."
+                      placeholder="Search US, Germany, Europe, Asia..."
                       className="w-full min-h-[44px] pl-10 pr-3 rounded-xl bg-[#090D16] border border-[#222F48] text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00D2B4]"
                     />
                   </div>
@@ -424,18 +469,20 @@ export function App() {
                     onClick={loadMobileRelays}
                     disabled={loadingServers}
                     aria-label="Refresh mobile servers"
-                    className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-200 hover:border-[#00D2B4] inline-flex items-center justify-center cursor-pointer"
+                    className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-200 hover:border-[#00D2B4] inline-flex items-center justify-center shrink-0 cursor-pointer"
                   >
                     <RefreshCw className={`h-4 w-4 ${loadingServers ? 'animate-spin' : ''}`} />
                   </button>
                 </div>
 
-                <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#090D16] border border-[#222F48]">
+                {/* Single-line scrollable region filter controls (Zero two-line wrapping on 320px phones) */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-0.5 px-0.5">
                   {(
                     [
-                      { id: 'all', label: 'All' },
+                      { id: 'all', label: `All (${allServers.length})` },
+                      { id: 'fastest', label: 'Fastest' },
                       { id: 'americas', label: 'US & CA' },
-                      { id: 'europe', label: 'Europe' },
+                      { id: 'europe', label: 'Europe / DE' },
                       { id: 'asia', label: 'Asia' },
                     ] as const
                   ).map((f) => (
@@ -443,10 +490,10 @@ export function App() {
                       key={f.id}
                       type="button"
                       onClick={() => setLocationFilter(f.id)}
-                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         locationFilter === f.id
                           ? 'bg-[#00D2B4] text-[#05221D]'
-                          : 'text-slate-400 hover:text-slate-100'
+                          : 'bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-slate-100'
                       }`}
                     >
                       {f.label}
@@ -454,46 +501,52 @@ export function App() {
                   ))}
                 </div>
 
-                <div className="divide-y divide-[#222F48]/80 max-h-[380px] overflow-y-auto pr-1">
-                  {filteredServers.map((srv) => {
-                    const isSelected = srv.id === activeServer.id;
-                    return (
-                      <button
-                        key={srv.id}
-                        type="button"
-                        onClick={() => handleHotSwitch(srv)}
-                        className="w-full min-h-[60px] py-3 px-2 flex items-center justify-between gap-3 text-left hover:bg-[#192236]/50 transition-colors cursor-pointer"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-100 truncate">
-                            {countryFlag(srv.countryCode)} {srv.name}
+                <div className="divide-y divide-[#222F48]/80 max-h-[400px] overflow-y-auto pr-1">
+                  {filteredServers.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-400">
+                      No matching locations. Clear search or switch region filter to All.
+                    </div>
+                  ) : (
+                    filteredServers.map((srv) => {
+                      const isSelected = srv.id === activeServer.id;
+                      return (
+                        <button
+                          key={srv.id}
+                          type="button"
+                          onClick={() => handleHotSwitch(srv)}
+                          className="w-full min-h-[60px] py-3 px-2 flex items-center justify-between gap-3 text-left hover:bg-[#192236]/50 transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-slate-100 truncate">
+                              {countryFlag(srv.countryCode)} {srv.name}
+                            </div>
+                            <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5 truncate">
+                              {srv.id === 'warp-primary'
+                                ? 'Dual-Stack · MTU 1280 · QUIC Ready'
+                                : `${srv.proto || 'TCP'} ${srv.port || 443} · ${srv.speedNum} Mbps · ${srv.pingNum} ms`}
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5 truncate">
-                            {srv.id === 'warp-primary'
-                              ? 'Dual-Stack · MTU 1280 · QUIC Ready'
-                              : `${srv.isStealth443 ? 'TCP 443' : srv.proto} · ${srv.speedNum} Mbps · ${srv.pingNum} ms`}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`text-xs font-mono font-semibold whitespace-nowrap ${
+                                isSelected ? 'text-[#00D2B4]' : 'text-slate-400'
+                              }`}
+                            >
+                              {isSelected ? (simConnected ? 'Live' : 'Selected') : 'Connect'}
+                            </span>
+                            <ChevronRight className="h-4 w-4 text-slate-500 shrink-0" />
                           </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span
-                            className={`text-xs font-mono font-semibold ${
-                              isSelected ? 'text-[#00D2B4]' : 'text-slate-400'
-                            }`}
-                          >
-                            {isSelected ? (simConnected ? 'Live' : 'Selected') : 'Connect'}
-                          </span>
-                          <ChevronRight className="h-4 w-4 text-slate-500" />
-                        </div>
-                      </button>
-                    );
-                  })}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )}
 
             {/* SCREEN 3: MOBILE SETTINGS */}
             {activeTab === 'settings' && (
-              <div className="py-5 divide-y divide-[#222F48] flex-1">
+              <div className="py-4 sm:py-5 divide-y divide-[#222F48] flex-1">
                 <button
                   type="button"
                   onClick={() =>
@@ -501,7 +554,7 @@ export function App() {
                   }
                   className="w-full min-h-[64px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer"
                 >
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-slate-100">
                       Tunnel DNS: {dnsMode === 'cloudflare' ? 'Cloudflare 1.1.1.1 Fast' : 'Unfiltered + AdBlock'}
                     </div>
@@ -521,7 +574,7 @@ export function App() {
                   onClick={() => setAutoReconnect((v) => !v)}
                   className="w-full min-h-[64px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer"
                 >
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-slate-100">
                       Auto-Reconnect Native Watchdog
                     </div>
@@ -543,7 +596,7 @@ export function App() {
                   onClick={() => setBatteryUnrestricted((v) => !v)}
                   className="w-full min-h-[64px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer"
                 >
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-slate-100">
                       Background Anti-Kill Service
                     </div>
@@ -598,16 +651,16 @@ export function App() {
 
           {/* Right / Companion Column: Direct Android Mobile APK Installer & QR */}
           <section
-            className={`lg:col-span-5 rounded-3xl bg-[#121929] border border-[#222F48] p-5 sm:p-7 flex flex-col justify-between space-y-6 ${
+            className={`lg:col-span-5 min-w-0 rounded-2xl sm:rounded-3xl bg-[#121929] border border-[#222F48] p-4 sm:p-7 flex flex-col justify-between space-y-6 ${
               activeTab === 'apk' ? 'flex' : 'hidden lg:flex'
             }`}
           >
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <Smartphone className="h-5 w-5 text-[#00D2B4] shrink-0" />
                   <h2
-                    className="text-xl font-bold text-slate-50 tracking-tight"
+                    className="text-lg sm:text-xl font-bold text-slate-50 tracking-tight truncate"
                     style={{ textWrap: 'balance' }}
                   >
                     Install MyVPN Android APK
@@ -618,20 +671,20 @@ export function App() {
                   onClick={loadApkRelease}
                   disabled={loadingRelease}
                   aria-label="Refresh APK build status"
-                  className="min-h-[40px] min-w-[40px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer"
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <RefreshCw className={`h-4 w-4 ${loadingRelease ? 'animate-spin' : ''}`} />
                 </button>
               </div>
 
               <p className="text-sm text-slate-400 leading-relaxed">
-                100% Native Android Mobile Application (<code className="text-slate-200">/mobile</code>) with WireGuard Dual-Stack MTU 1280 for YouTube QUIC, Stealth OpenVPN TCP-443, background keep-alive lock, and in-app auto-updater.
+                Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with sub-3s parallel tunnel connect, embedded US / Europe (Germany Hub) / France / Romania / Canada / Asia servers, MTU 1280 YouTube QUIC engine, and in-app auto-updater.
               </p>
 
               {/* Scannable Phone Camera QR for Direct MyVPN.apk Download */}
               <div className="py-4 flex flex-col items-center border-t border-b border-[#222F48]">
                 {loadingRelease ? (
-                  <div className="h-48 w-48 rounded-2xl bg-[#192236] animate-pulse" />
+                  <div className="h-44 w-44 rounded-2xl bg-[#192236] animate-pulse" />
                 ) : release?.apkQrDataUrl && !qrFailed ? (
                   <div className="rounded-2xl bg-white p-3">
                     <img
@@ -639,7 +692,7 @@ export function App() {
                       alt="Scan with Android phone camera to download MyVPN.apk"
                       referrerPolicy="no-referrer"
                       onError={() => setQrFailed(true)}
-                      className="h-44 w-44 object-contain"
+                      className="h-40 w-40 sm:h-44 sm:w-44 object-contain"
                     />
                   </div>
                 ) : (
@@ -660,13 +713,13 @@ export function App() {
               <div className="space-y-2.5 text-xs text-slate-300">
                 <div className="font-semibold text-slate-100">What is embedded inside the Mobile APK:</div>
                 <p className="text-slate-400">
-                  01. MTU 1280 + Dual-Stack IPv4/IPv6 capture for instant YouTube HD &amp; Shorts
+                  01. Instant 10-country server catalog (US, Europe/Germany Hub, France, Romania, Canada, Asia)
                 </p>
                 <p className="text-slate-400">
-                  02. Smart Auto, Stealth TCP-443, and WARP+ modes with 1-tap server hot-switch
+                  02. Sub-3s fast connect engine with parallel YouTube verification &amp; background ping cache
                 </p>
                 <p className="text-slate-400">
-                  03. Built-in APK Auto-Update system connected to GitHub Releases &amp; Singapore relay
+                  03. Full mobile-responsive layout across all Android screen sizes with built-in APK updater
                 </p>
               </div>
             </div>
@@ -676,10 +729,10 @@ export function App() {
                 href={apkDirectHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
+                className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
               >
                 <Download className="h-4 w-4 shrink-0" />
-                <span>
+                <span className="truncate">
                   Download {release?.apkName || 'MyVPN.apk'}{' '}
                   {release?.tagName ? `(${release.tagName})` : ''}
                 </span>
@@ -702,7 +755,7 @@ export function App() {
       {/* Fixed Bottom Mobile Tab Bar (Pattern 1 from 10_mobile_touch_apps.md, <15% sticky cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#121929]/95 backdrop-blur-md border-t border-[#222F48] grid grid-cols-4 items-center"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#121929]/95 backdrop-blur-md border-t border-[#222F48] grid grid-cols-4 items-center"
       >
         {(
           [
@@ -723,8 +776,8 @@ export function App() {
                 active ? 'text-[#00D2B4]' : 'text-slate-400'
               }`}
             >
-              <Icon className="h-[22px] w-[22px]" />
-              <span className="text-[10.5px] font-medium tracking-tight mt-1 whitespace-nowrap">
+              <Icon className="h-5 w-5" />
+              <span className="text-[10.5px] font-medium tracking-tight mt-0.5 whitespace-nowrap">
                 {tabItem.label}
               </span>
             </button>

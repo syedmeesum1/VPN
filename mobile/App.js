@@ -6,6 +6,7 @@ import {
   DeviceEventEmitter,
   FlatList,
   Image,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   NativeModules,
@@ -19,24 +20,27 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
+import { BOOTSTRAP_GLOBAL_SERVERS } from './bootstrapServers';
 
 const { VpnModule } = NativeModules;
 
 const APP_VERSION = '1.0.0';
 const GITHUB_REPO = 'syedmeesum1/VPN';
 const MIRROR_API_BASE = 'https://ais-pre-dfmlbvfto3oqzpe7ktad6y-1033730977882.asia-southeast1.run.app';
+const RAW_GLOBAL_SERVERS_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/public/servers-global.json`;
 const PROFILES_KEY = 'myvpn_profiles_v1';
 const AUTO_RECONNECT_KEY = 'myvpn_auto_reconnect_v1';
 const EXCLUDED_APPS_KEY = 'myvpn_excluded_apps_v1';
 const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
 const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
-const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v34';
+const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v35';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
 
 const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO']);
@@ -101,9 +105,26 @@ function isAutoManagedProfile(profile) {
   );
 }
 
+function isPort80Config(config) {
+  if (bridgeInfo(config)?.port === '80') return true;
+  return /^\s*remote\s+\S+\s+80\b/im.test(config || '');
+}
+
 function isStandardWebPort(config) {
   if (bridgeInfo(config)?.port === '443') return true;
-  return /^\s*remote\s+\S+\s+(443|80)\b/im.test(config || '');
+  return /^\s*remote\s+\S+\s+443\b/im.test(config || '');
+}
+
+function hasHealthyMultiCountryMix(list) {
+  const autoList = (list || []).filter(
+    (p) => isAutoManagedProfile(p) && !isWarpProfileConfig(p?.config)
+  );
+  if (autoList.length < 8) return false;
+  if (autoList.some((p) => isPort80Config(p?.config))) return false;
+  const countries = new Set(autoList.map((p) => String(p?.countryCode || '').toUpperCase()).filter(Boolean));
+  if (countries.size < 5) return false;
+  const jpCount = autoList.filter((p) => String(p?.countryCode || '').toUpperCase() === 'JP').length;
+  return jpCount <= Math.ceil(autoList.length * 0.45);
 }
 
 function applyDnsToConfig(config, dnsMode) {
@@ -269,6 +290,13 @@ function isNewerVersion(remote, local) {
 }
 
 export default function App() {
+  const { width: winW, height: winH } = useWindowDimensions();
+  const isCompact = winW < 368 || winH < 720;
+  const isTiny = winW < 342;
+  const isTablet = winW >= 600;
+  const ringSize = isCompact ? 148 : isTablet ? 196 : 172;
+  const btnSize = ringSize - (isCompact ? 32 : 38);
+
   const [tab, setTab] = useState('connect');
   const [profiles, setProfiles] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
@@ -377,7 +405,7 @@ export default function App() {
         }
 
         const migratedV33 = await AsyncStorage.getItem(TCP443_MIGRATION_KEY);
-        const migratedV34 = await AsyncStorage.getItem(GLOBAL_MIGRATION_KEY);
+        const migratedV35 = await AsyncStorage.getItem(GLOBAL_MIGRATION_KEY);
 
         if (!migratedV33 && !isUp) {
           try {
@@ -387,53 +415,69 @@ export default function App() {
           }
         }
 
-        if (!migratedV34) {
-          // One-time v1.0.34 upgrade: replace Japan-only server cache with multi-country US, Europe, Canada & Asia servers
-          try {
-            const vg = await fetchVpnGateServers();
-            const customOnly = loaded.filter((p) => !isAutoManagedProfile(p));
-            const existingWarp = loaded.filter(
-              (p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
-            );
-            const nextList = [...customOnly, ...vg, ...existingWarp];
-            if (nextList.length > 0) {
-              loaded = nextList;
-              const keepCurrent = isUp && loadedSel && nextList.some((p) => p.id === loadedSel);
-              loadedSel = keepCurrent ? loadedSel : (vg[0] || nextList[0]).id;
-              await persistProfiles(loaded, loadedSel);
-              await AsyncStorage.setItem(GLOBAL_MIGRATION_KEY, '1');
-            }
-          } catch {
-            // retry on next launch if offline
+        // Instant 0ms multi-country upgrade: replace Japan-only or legacy port-80 cache immediately
+        // with wire-verified US, Europe/Germany-Hub, France, Romania, Canada & Asia servers (zero network wait)
+        if (!migratedV35 || !hasHealthyMultiCountryMix(loaded)) {
+          const customOnly = loaded.filter((p) => !isAutoManagedProfile(p));
+          const existingWarp = loaded.filter(
+            (p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+          );
+          const nextList = [...customOnly, ...BOOTSTRAP_GLOBAL_SERVERS, ...existingWarp];
+          if (nextList.length > 0) {
+            loaded = nextList;
+            const keepCurrent = isUp && loadedSel && nextList.some((p) => p.id === loadedSel);
+            loadedSel = keepCurrent ? loadedSel : (BOOTSTRAP_GLOBAL_SERVERS[0] || nextList[0]).id;
+            await persistProfiles(loaded, loadedSel);
+            await AsyncStorage.setItem(GLOBAL_MIGRATION_KEY, '1');
           }
           await AsyncStorage.setItem(TCP443_MIGRATION_KEY, '1');
         }
 
         if (!isUp && loaded.length === 0) {
-          let seeded = [];
-          try {
-            const vg = await fetchVpnGateServers();
-            seeded = [...vg];
-          } catch {
-            // ignore offline on startup
-          }
-          try {
-            if (VpnModule?.registerWarp) {
-              const warp = await VpnModule.registerWarp();
-              if (warp?.config) seeded.push(warp);
-            }
-          } catch {
-            // ignore if WARP reg blocked
-          }
-          if (seeded.length > 0) {
-            loaded = seeded;
-            loadedSel = seeded[0].id;
-            await persistProfiles(seeded, seeded[0].id);
+          loaded = [...BOOTSTRAP_GLOBAL_SERVERS];
+          loadedSel = loaded[0]?.id || null;
+          if (loadedSel) {
+            await persistProfiles(loaded, loadedSel);
           }
         }
 
+        // Start fast parallel ping scan immediately in background so 1-tap Connect needs 0ms pre-scan
         if (loaded.length > 0) {
           scanServerPings(loaded, true).catch(() => {});
+        }
+
+        // Silent non-blocking refresh from unblocked GitHub Raw CDN & WARP registration
+        if (!isUp) {
+          (async () => {
+            try {
+              const freshGlobal = await fetchVpnGateServers();
+              if (Array.isArray(freshGlobal) && hasHealthyMultiCountryMix(freshGlobal) && !busyRef.current) {
+                const customOnly = loaded.filter((p) => !isAutoManagedProfile(p));
+                let existingWarp = loaded.filter(
+                  (p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+                );
+                if (existingWarp.length === 0 && VpnModule?.registerWarp) {
+                  try {
+                    const w = await VpnModule.registerWarp();
+                    if (w?.config) existingWarp = [w];
+                  } catch {
+                    // ignore if WARP registration blocked on current ISP
+                  }
+                }
+                const mergedBg = [...customOnly, ...freshGlobal, ...existingWarp];
+                const nextSelBg =
+                  loadedSel && mergedBg.some((p) => p.id === loadedSel)
+                    ? loadedSel
+                    : mergedBg[0]?.id || null;
+                if (mergedBg.length > 0 && !shouldBeConnectedRef.current && !busyRef.current) {
+                  await persistProfiles(mergedBg, nextSelBg);
+                  scanServerPings(mergedBg, true).catch(() => {});
+                }
+              }
+            } catch {
+              // keep embedded multi-country bootstrap servers
+            }
+          })();
         }
 
         if (isUp) {
@@ -776,8 +820,8 @@ export default function App() {
 
       if (!certObj) {
         const [caRes, certRes] = await Promise.all([
-          fetchWithTimeout('https://black.riseup.net/ca.crt', {}, 7000),
-          fetchWithTimeout('https://api.black.riseup.net/3/cert', { method: 'POST' }, 7000),
+          fetchWithTimeout('https://black.riseup.net/ca.crt', {}, 4200),
+          fetchWithTimeout('https://api.black.riseup.net/3/cert', { method: 'POST' }, 4200),
         ]);
         if (!caRes.ok || !certRes.ok) return [];
         const caPem = (await caRes.text()).trim();
@@ -794,7 +838,7 @@ export default function App() {
         await AsyncStorage.setItem(RISEUP_CERT_CACHE_KEY, JSON.stringify(certObj));
       }
 
-      const eipRes = await fetchWithTimeout('https://api.black.riseup.net/3/config/eip-service.json', {}, 7000);
+      const eipRes = await fetchWithTimeout('https://api.black.riseup.net/3/config/eip-service.json', {}, 4200);
       if (!eipRes.ok) return [];
       const eip = await eipRes.json();
       const locs = eip?.locations || {};
@@ -803,7 +847,7 @@ export default function App() {
 
       const countryLabels = {
         US: 'United States',
-        NL: 'Netherlands • EU/DE Hub',
+        NL: 'Europe (NL / Germany Hub)',
         FR: 'France • Europe',
         DE: 'Germany • Europe',
         CA: 'Canada',
@@ -824,14 +868,16 @@ export default function App() {
         if (!ovpnTransport) continue;
 
         perLocCount[locKey] = (perLocCount[locKey] || 0) + 1;
-        if (perLocCount[locKey] > 2) continue;
+        if (perLocCount[locKey] > 3) continue;
 
-        const ports = Array.isArray(ovpnTransport.ports) ? ovpnTransport.ports : ['80'];
-        const chosenPort = ports.includes('443')
+        // Avoid Port 80 (intercepted by PTCL transparent HTTP proxy); prefer 443 or 1194
+        const ports = Array.isArray(ovpnTransport.ports) ? ovpnTransport.ports.map(String) : ['1194'];
+        const non80 = ports.filter((p) => p !== '80');
+        const chosenPort = non80.includes('443')
           ? 443
-          : ports.includes('80')
-            ? 80
-            : parseInt(ports[0] || '80', 10) || 80;
+          : non80.includes('1194')
+            ? 1194
+            : parseInt(non80[0] || '1194', 10) || 1194;
         const countryTitle = countryLabels[cc] || city;
         const idx = perLocCount[locKey];
 
@@ -848,19 +894,22 @@ export default function App() {
           'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305',
           'auth SHA512',
           'tls-version-min 1.2',
-          'keepalive 10 30',
+          'keepalive 10 45',
           `<ca>\n${certObj.caPem}\n</ca>`,
           `<cert>\n${certObj.certPem}\n</cert>`,
           `<key>\n${certObj.keyPem}\n</key>`,
         ].join('\n');
 
         out.push({
-          id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}`,
+          id: `riseup-${cc.toLowerCase()}-${ip.replace(/\./g, '-')}-${chosenPort}`,
           name: `${countryTitle} — ${city} #${idx}`,
-          region: `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
+          region:
+            cc === 'NL'
+              ? `NL / DE Germany Hub • TCP ${chosenPort} • 10 Gbps`
+              : `${cc} • TCP ${chosenPort} • 10 Gbps Dedicated`,
           countryCode: cc,
           speedNum: 1000,
-          pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 145 : 195,
+          pingNum: cc === 'NL' || cc === 'FR' || cc === 'DE' ? 138 : 190,
           sessions: 1,
           config: ovpnCfg,
         });
@@ -872,25 +921,23 @@ export default function App() {
   }
 
   async function fetchVpnGateServers() {
-    try {
-      const mirrorRes = await fetchWithTimeout(`${MIRROR_API_BASE}/api/servers/vpngate`, {}, 7000);
-      if (mirrorRes.ok) {
-        const payload = await mirrorRes.json();
-        if (Array.isArray(payload?.servers) && payload.servers.length >= 6) {
-          const distinctCountries = new Set(payload.servers.map((s) => s.countryCode)).size;
-          if (distinctCountries >= 4) {
-            return payload.servers.slice(0, 36);
-          }
-        }
-      }
-    } catch {
-      // fallback to direct phone-side multi-country aggregator below
-    }
-
-    const [riseupOutcome, vgOutcome] = await Promise.allSettled([
+    // Fast parallel fetch from unblocked GitHub Raw CDN + Dedicated US/Europe gateways + Global VPNGate
+    const [rawGithubOutcome, riseupOutcome, vgOutcome] = await Promise.allSettled([
+      fetchWithTimeout(RAW_GLOBAL_SERVERS_URL, {}, 3800),
       fetchRiseupDedicatedServers(),
-      fetchWithTimeout('https://www.vpngate.net/api/iphone/', {}, 11000),
+      fetchWithTimeout('https://www.vpngate.net/api/iphone/', {}, 4500),
     ]);
+
+    let rawCatalog = [];
+    if (rawGithubOutcome.status === 'fulfilled' && rawGithubOutcome.value.ok) {
+      try {
+        const json = await rawGithubOutcome.value.json();
+        const arr = Array.isArray(json) ? json : Array.isArray(json?.servers) ? json.servers : [];
+        rawCatalog = arr.filter((s) => s?.config && !isPort80Config(s.config));
+      } catch {
+        // ignore JSON parse
+      }
+    }
 
     const dedicatedList = riseupOutcome.status === 'fulfilled' ? riseupOutcome.value : [];
     const parsed = [];
@@ -908,14 +955,15 @@ export default function App() {
         const cc = (cols[6] || 'UN').trim().toUpperCase();
         const sessions = parseInt(cols[7], 10) || 0;
         const b64 = (cols[14] || '').trim();
-        if (!ip || !b64 || speedNum < 5) continue;
+        if (!ip || !b64 || speedNum < 2) continue;
         const cfg = decodeBase64(b64);
         if (!cfg.includes('remote ') || !cfg.includes('<ca>')) continue;
         const isTcp = /^\s*proto\s+tcp/im.test(cfg);
         const portM = cfg.match(/^\s*remote\s+\S+\s+(\d+)\b/im);
         const port = portM ? parseInt(portM[1], 10) || 443 : isTcp ? 443 : 1194;
+        if (port === 80 || isPort80Config(cfg)) continue;
         const qualityScore =
-          (isTcp && port === 443 ? 1200 : isTcp ? 600 : 0) +
+          (isTcp && port === 443 ? 1200 : isTcp ? 650 : 0) +
           Math.min(speedNum, 450) -
           pingNum * 0.6 -
           Math.min(sessions, 400) * 0.3;
@@ -935,7 +983,6 @@ export default function App() {
 
     parsed.sort((a, b) => b.qualityScore - a.qualityScore);
 
-    // 2-Pass Country-Diverse Selection so Japan never crowds out US, Europe (DE/NL/RO/CH), Canada, or Asia (TH/KR/VN/TW)
     const nonJpByCountry = {};
     const jpServers = [];
     for (const srv of parsed) {
@@ -951,9 +998,31 @@ export default function App() {
     const diverseNonJp = Object.values(nonJpByCountry).flat();
     diverseNonJp.sort((a, b) => b.qualityScore - a.qualityScore);
 
-    const combined = [...dedicatedList, ...diverseNonJp, ...jpServers.slice(0, 6)].slice(0, 36);
-    if (combined.length === 0) throw new Error('No global OpenVPN servers available right now.');
-    return combined;
+    // Deduplicate across live dedicated + live non-JP + GitHub Raw CDN + embedded wire-verified bootstrap
+    const seenEndpoints = new Set();
+    const mergedNonJp = [];
+    const mergedJp = [];
+
+    const addUnique = (srv) => {
+      if (!srv?.config || isPort80Config(srv.config)) return;
+      const epKey = parseEndpoint(srv.config);
+      if (!epKey || seenEndpoints.has(epKey)) return;
+      seenEndpoints.add(epKey);
+      if (String(srv.countryCode || '').toUpperCase() === 'JP') {
+        if (mergedJp.length < 4) mergedJp.push(srv);
+      } else {
+        mergedNonJp.push(srv);
+      }
+    };
+
+    dedicatedList.forEach(addUnique);
+    diverseNonJp.forEach(addUnique);
+    rawCatalog.forEach(addUnique);
+    BOOTSTRAP_GLOBAL_SERVERS.forEach(addUnique);
+    jpServers.slice(0, 4).forEach(addUnique);
+
+    const combined = [...mergedNonJp, ...mergedJp].slice(0, 36);
+    return combined.length > 0 ? combined : [...BOOTSTRAP_GLOBAL_SERVERS];
   }
 
   async function ensureWarpProfile(currentList) {
@@ -1000,41 +1069,36 @@ export default function App() {
       try {
         const { warpItem, nextList } = await ensureWarpProfile(current);
         current = nextList;
-        let tcpBackups = current.filter((p) => isStealth443Profile(p));
+        let tcpBackups = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
         if (tcpBackups.length === 0) {
-          try {
-            const vg = await fetchVpnGateServers();
-            current = [...current, ...vg];
-            tcpBackups = vg.filter((p) => isStealth443Profile(p));
-          } catch {
-            // ignore
-          }
+          current = [...current, ...BOOTSTRAP_GLOBAL_SERVERS];
+          tcpBackups = BOOTSTRAP_GLOBAL_SERVERS.filter((p) => isStealth443Profile(p));
         }
         tcpBackups = sortCandidatesByLivePing(tcpBackups, livePingsRef.current);
         return { candidates: [warpItem, ...tcpBackups.slice(0, 5)], updatedList: current };
       } catch {
-        // fallback to Stealth TCP-443 below
+        // fallback to Stealth TCP below
       }
     }
 
-    let stealthList = current.filter((p) => isStealth443Profile(p));
+    let stealthList = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
     if (stealthList.length < 4) {
-      setSubstatus('Fetching global US, Europe & Asia Stealth servers...');
-      try {
-        const vg = await fetchVpnGateServers();
-        const keepCustomAndWarp = current.filter(
-          (p) => !isAutoManagedProfile(p) || String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
-        );
-        current = [...keepCustomAndWarp, ...vg];
-        stealthList = current.filter((p) => isStealth443Profile(p));
-      } catch {
-        // ignore
-      }
+      const keepCustomAndWarp = current.filter(
+        (p) => !isAutoManagedProfile(p) || String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
+      );
+      current = [...keepCustomAndWarp, ...BOOTSTRAP_GLOBAL_SERVERS];
+      stealthList = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
     }
 
-    if (!explicitTarget && stealthList.length > 0 && VpnModule?.pingServers) {
-      setSubstatus('Scanning fastest live server (lowest ms) from Pakistan...');
-      const pings = await scanServerPings(stealthList, true);
+    // Sub-3s Instant Connect: skip blocking ping scan if user picked a server OR background ping cache already has >= 3 live servers
+    const cachedReachableCount = stealthList.filter((p) => livePingsRef.current[p.id] > 0).length;
+    if (!explicitTarget && cachedReachableCount < 3 && stealthList.length > 0 && VpnModule?.pingServers) {
+      setSubstatus('Finding fastest server from Pakistan...');
+      const quickBatch = stealthList.slice(0, 14);
+      const pings = await scanServerPings(quickBatch, true);
+      if (stealthList.length > 14) {
+        scanServerPings(stealthList.slice(14), true).catch(() => {});
+      }
       stealthList = sortCandidatesByLivePing(stealthList, pings);
     } else {
       stealthList = sortCandidatesByLivePing(stealthList, livePingsRef.current);
@@ -1044,15 +1108,12 @@ export default function App() {
       if (explicitTarget && isStealth443Profile(explicitTarget)) {
         stealthList = [explicitTarget, ...stealthList.filter((p) => p.id !== explicitTarget.id)];
       }
-      return { candidates: stealthList.slice(0, 7), updatedList: current };
+      return { candidates: stealthList.slice(0, 6), updatedList: current };
     }
 
-    // 'smart' mode:
-    // - If user explicitly tapped a specific server in Locations, connect to it first!
-    // - On 1-tap QUICK CONNECT, automatically pick the lowest-ms reachable Stealth TCP server measured directly from Pakistan!
     const ordered = [];
     const pushUnique = (item) => {
-      if (item && !ordered.some((x) => x.id === item.id)) {
+      if (item && !isPort80Config(item.config) && !ordered.some((x) => x.id === item.id)) {
         ordered.push(item);
       }
     };
@@ -1063,7 +1124,7 @@ export default function App() {
       pushUnique(currentActive);
     }
 
-    stealthList.slice(0, 7).forEach(pushUnique);
+    stealthList.slice(0, 6).forEach(pushUnique);
     current.filter((p) => isWarpProfileConfig(p.config)).forEach(pushUnique);
     current.slice(0, 4).forEach(pushUnique);
 
@@ -1451,684 +1512,808 @@ export default function App() {
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
 
-      {/* Top Commercial Header */}
-      <View style={styles.header}>
-        <View style={styles.brand}>
-          <Image source={require('./assets/icon.png')} style={styles.logo} />
-          <View>
-            <Text style={styles.brandText}>MyVPN</Text>
-            <Text style={styles.versionSub}>v{APP_VERSION} • QUIC &amp; Stealth Engine</Text>
+      {/* Top Responsive Commercial Header */}
+      <View style={styles.headerOuter}>
+        <View style={[styles.header, { paddingHorizontal: isCompact ? 13 : 18 }]}>
+          <View style={styles.brand}>
+            <Image source={require('./assets/icon.png')} style={styles.logo} />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.brandText} numberOfLines={1}>
+                MyVPN
+              </Text>
+              <Text style={styles.versionSub} numberOfLines={1}>
+                v{APP_VERSION} • Global Fast Engine
+              </Text>
+            </View>
           </View>
-        </View>
-        <View style={[styles.statusBadge, { borderColor: statusColor }]}>
-          <View style={[styles.dot, { backgroundColor: statusColor }]} />
-          <Text style={[styles.statusBadgeText, { color: statusColor }]}>{statusLabel}</Text>
+          <View style={[styles.statusBadge, { borderColor: statusColor }]}>
+            <View style={[styles.dot, { backgroundColor: statusColor }]} />
+            <Text style={[styles.statusBadgeText, { color: statusColor }]} numberOfLines={1}>
+              {statusLabel}
+            </Text>
+          </View>
         </View>
       </View>
 
       {/* TAB 1: CONNECT */}
       {tab === 'connect' && (
-        <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-          {excludedApps.length > 0 && (
-            <TouchableOpacity
-              style={[styles.alertBanner, { borderColor: COLORS.amber, backgroundColor: 'rgba(251,191,36,0.10)' }]}
-              onPress={resetExcludedApps}
-              activeOpacity={0.8}
-            >
-              <View style={{ flex: 1, paddingRight: 8 }}>
-                <Text style={[styles.alertTitle, { color: COLORS.amber }]}>
-                  ⚠️ {excludedApps.length} App(s) Bypassing VPN (Split Tunnel)
-                </Text>
-                <Text style={styles.alertSub}>
-                  Tap here to reset so YouTube, Telegram &amp; ALL apps use VPN
-                </Text>
-              </View>
-              <Text style={{ color: COLORS.amber, fontWeight: '800', fontSize: 12 }}>Reset ›</Text>
-            </TouchableOpacity>
-          )}
-
-          {/* Smart Protocol Segmented Selector (ProtonVPN / 1.1.1.1 benchmark) */}
-          <View style={styles.modeWrap}>
-            <View style={styles.modeTrack}>
-              {MODE_OPTIONS.map((m) => {
-                const active = connMode === m.id;
-                return (
-                  <TouchableOpacity
-                    key={m.id}
-                    disabled={busy}
-                    onPress={async () => {
-                      await changeConnectionMode(m.id);
-                      if (connected) {
-                        connectWithEngine(null, m.id);
-                      }
-                    }}
-                    style={[styles.modeBtn, active && styles.modeBtnActive]}
-                    activeOpacity={0.85}
-                  >
-                    <Text style={[styles.modeBtnText, active && styles.modeBtnTextActive]}>
-                      {m.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-            <Text style={styles.modeHint}>{activeModeObj.hint}</Text>
-          </View>
-
-          {/* Hero Shield Ring Button */}
-          <View style={styles.powerWrap}>
-            <TouchableOpacity
-              activeOpacity={0.86}
-              disabled={busy}
-              onPress={toggleVpn}
-              style={[
-                styles.powerRing,
-                connected && styles.powerRingConnected,
-                busy && styles.powerRingBusy,
-              ]}
-            >
-              <View style={[styles.powerBtn, connected && styles.powerBtnConnected]}>
-                {busy ? (
-                  <>
-                    <ActivityIndicator size="large" color={connected ? '#05221D' : COLORS.accent} />
-                    <Text style={[styles.powerLabel, { marginTop: 10 }, connected && { color: '#05221D' }]}>
-                      TESTING...
-                    </Text>
-                  </>
-                ) : (
-                  <>
-                    <View style={styles.powerIconWrap}>
-                      <View
-                        style={[
-                          styles.powerCircle,
-                          { borderColor: connected ? '#05221D' : COLORS.text },
-                        ]}
-                      />
-                      <View
-                        style={[
-                          styles.powerStem,
-                          {
-                            backgroundColor: connected ? '#05221D' : COLORS.text,
-                            borderColor: connected ? COLORS.accent : COLORS.surface,
-                          },
-                        ]}
-                      />
-                    </View>
-                    <Text style={[styles.powerLabel, connected && { color: '#05221D' }]}>
-                      {connected ? 'DISCONNECT' : 'QUICK CONNECT'}
-                    </Text>
-                  </>
-                )}
-              </View>
-            </TouchableOpacity>
-
-            <Text style={[styles.timer, connected && { color: COLORS.text }]}>
-              {connected ? formatDuration(elapsedMs) : '00:00:00'}
-            </Text>
-            <Text style={styles.substatus} numberOfLines={2}>
-              {substatus}
-            </Text>
-          </View>
-
-          {/* Active Location & 1-Tap Hot-Switch Card */}
-          <View style={[styles.card, { marginBottom: 12 }]}>
-            <View style={styles.rowBetween}>
+        <ScrollView
+          contentContainerStyle={[
+            styles.content,
+            { paddingHorizontal: isCompact ? 12 : 16, paddingTop: isCompact ? 9 : 12 },
+          ]}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.responsiveShell}>
+            {excludedApps.length > 0 && (
               <TouchableOpacity
-                style={{ flex: 1, paddingRight: 10 }}
-                onPress={() => setTab('servers')}
+                style={[styles.alertBanner, { borderColor: COLORS.amber, backgroundColor: 'rgba(251,191,36,0.10)' }]}
+                onPress={resetExcludedApps}
                 activeOpacity={0.8}
               >
-                <Text style={styles.sectionEyebrow}>ACTIVE LOCATION</Text>
-                <Text style={[styles.serverName, { marginTop: 3 }]} numberOfLines={1}>
-                  {activeProfile
-                    ? `${countryFlag(activeProfile.countryCode)} ${activeProfile.name}`
-                    : '⚡ Auto-Select Fastest Server'}
-                </Text>
-                <Text style={styles.serverMeta} numberOfLines={1}>
-                  {ipText}
-                </Text>
-              </TouchableOpacity>
-
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <TouchableOpacity
-                  disabled={busy || loadingFree}
-                  onPress={quickHopNextServer}
-                  style={styles.hopBtn}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.hopBtnText}>Hop ↻</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => setTab('servers')}
-                  style={styles.changeBtn}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.changeBtnText}>Servers ›</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-
-            {activeProfile && (
-              <>
-                <View style={styles.divider} />
-                <View style={styles.rowBetween}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Text style={styles.protoTag}>{protocolBadgeText(activeProfile.config)}</Text>
-                    {livePings[activeProfile.id] > 0 && (
-                      <Text
-                        style={[
-                          styles.protoTag,
-                          {
-                            color: livePings[activeProfile.id] < 180 ? COLORS.green : COLORS.amber,
-                          },
-                        ]}
-                      >
-                        ⚡ {livePings[activeProfile.id]} ms
-                      </Text>
-                    )}
-                  </View>
-                  <Text style={styles.chipText} numberOfLines={1}>
-                    {parseEndpoint(activeProfile.config)}
+                <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+                  <Text style={[styles.alertTitle, { color: COLORS.amber }]}>
+                    ⚠️ {excludedApps.length} App(s) Bypassing VPN (Split Tunnel)
+                  </Text>
+                  <Text style={styles.alertSub}>
+                    Tap here to reset so YouTube, Telegram &amp; ALL apps use VPN
                   </Text>
                 </View>
-              </>
-            )}
-          </View>
-
-          {/* Live App Unblock & Latency Verification Strip (YouTube / Telegram / 18+ Web) */}
-          <View style={[styles.card, { marginBottom: 12, paddingVertical: 12 }]}>
-            <View style={[styles.rowBetween, { marginBottom: 10 }]}>
-              <Text style={styles.sectionEyebrow}>LIVE APP &amp; STREAMING HEALTH</Text>
-              <TouchableOpacity onPress={runLiveDiagnostics} disabled={diagRunning} activeOpacity={0.7}>
-                <Text style={{ color: COLORS.accent, fontSize: 11.5, fontWeight: '700' }}>
-                  {diagRunning ? 'Testing...' : 'Verify Now ↻'}
-                </Text>
+                <Text style={{ color: COLORS.amber, fontWeight: '800', fontSize: 12, flexShrink: 0 }}>Reset ›</Text>
               </TouchableOpacity>
+            )}
+
+            {/* Smart Protocol Segmented Selector */}
+            <View style={styles.modeWrap}>
+              <View style={styles.modeTrack}>
+                {MODE_OPTIONS.map((m) => {
+                  const active = connMode === m.id;
+                  return (
+                    <TouchableOpacity
+                      key={m.id}
+                      disabled={busy}
+                      onPress={async () => {
+                        await changeConnectionMode(m.id);
+                        if (connected) {
+                          connectWithEngine(null, m.id);
+                        }
+                      }}
+                      style={[styles.modeBtn, active && styles.modeBtnActive]}
+                      activeOpacity={0.85}
+                    >
+                      <Text
+                        style={[styles.modeBtnText, active && styles.modeBtnTextActive]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.8}
+                      >
+                        {m.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              <Text style={styles.modeHint} numberOfLines={2}>
+                {activeModeObj.hint}
+              </Text>
             </View>
 
-            <View style={styles.healthRow}>
-              <View style={styles.healthItem}>
-                <Text style={styles.healthTitle}>YouTube &amp; Social</Text>
-                <Text
+            {/* Adaptive Hero Shield Ring Button */}
+            <View style={[styles.powerWrap, { paddingVertical: isCompact ? 8 : 14 }]}>
+              <TouchableOpacity
+                activeOpacity={0.86}
+                disabled={busy}
+                onPress={toggleVpn}
+                style={[
+                  styles.powerRing,
+                  { width: ringSize, height: ringSize, borderRadius: ringSize / 2 },
+                  connected && styles.powerRingConnected,
+                  busy && styles.powerRingBusy,
+                ]}
+              >
+                <View
                   style={[
-                    styles.healthVal,
-                    {
-                      color: diagRunning
-                        ? COLORS.amber
-                        : diag.checked
-                          ? diag.youtubeOk ? COLORS.green : COLORS.red
-                          : COLORS.muted,
-                    },
+                    styles.powerBtn,
+                    { width: btnSize, height: btnSize, borderRadius: btnSize / 2 },
+                    connected && styles.powerBtnConnected,
                   ]}
                 >
-                  {diagRunning
-                    ? '...'
-                    : diag.checked
-                      ? diag.youtubeOk ? `✓ ${diag.youtubeMs}ms` : '✕ Blocked'
-                      : connected ? 'Tap Verify' : 'YT • FB • IG • WA'}
-                </Text>
+                  {busy ? (
+                    <>
+                      <ActivityIndicator size="large" color={connected ? '#05221D' : COLORS.accent} />
+                      <Text style={[styles.powerLabel, { marginTop: 9 }, connected && { color: '#05221D' }]}>
+                        CONNECTING...
+                      </Text>
+                    </>
+                  ) : (
+                    <>
+                      <View style={styles.powerIconWrap}>
+                        <View
+                          style={[
+                            styles.powerCircle,
+                            { borderColor: connected ? '#05221D' : COLORS.text },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.powerStem,
+                            {
+                              backgroundColor: connected ? '#05221D' : COLORS.text,
+                              borderColor: connected ? COLORS.accent : COLORS.surface,
+                            },
+                          ]}
+                        />
+                      </View>
+                      <Text
+                        style={[styles.powerLabel, connected && { color: '#05221D' }]}
+                        numberOfLines={1}
+                      >
+                        {connected ? 'DISCONNECT' : 'QUICK CONNECT'}
+                      </Text>
+                    </>
+                  )}
+                </View>
+              </TouchableOpacity>
+
+              <Text style={[styles.timer, isCompact && { fontSize: 22, marginTop: 8 }, connected && { color: COLORS.text }]}>
+                {connected ? formatDuration(elapsedMs) : '00:00:00'}
+              </Text>
+              <Text style={styles.substatus} numberOfLines={2}>
+                {substatus}
+              </Text>
+            </View>
+
+            {/* Active Location & 1-Tap Hot-Switch Card */}
+            <View style={[styles.card, { marginBottom: 10, padding: isCompact ? 12 : 14 }]}>
+              <View
+                style={[
+                  styles.rowBetween,
+                  isTiny && { flexDirection: 'column', alignItems: 'stretch', gap: 10 },
+                ]}
+              >
+                <TouchableOpacity
+                  style={{ flex: 1, minWidth: 0, paddingRight: isTiny ? 0 : 10 }}
+                  onPress={() => setTab('servers')}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.sectionEyebrow}>ACTIVE LOCATION</Text>
+                  <Text style={[styles.serverName, { marginTop: 3 }]} numberOfLines={1}>
+                    {activeProfile
+                      ? `${countryFlag(activeProfile.countryCode)} ${activeProfile.name}`
+                      : '⚡ Auto-Select Fastest Server'}
+                  </Text>
+                  <Text style={styles.serverMeta} numberOfLines={1}>
+                    {ipText}
+                  </Text>
+                </TouchableOpacity>
+
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexShrink: 0,
+                  }}
+                >
+                  <TouchableOpacity
+                    disabled={busy || loadingFree}
+                    onPress={quickHopNextServer}
+                    style={[styles.hopBtn, isTiny && { flex: 1, alignItems: 'center' }]}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.hopBtnText} numberOfLines={1}>
+                      Hop ↻
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setTab('servers')}
+                    style={[styles.changeBtn, isTiny && { flex: 1, alignItems: 'center' }]}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.changeBtnText} numberOfLines={1}>
+                      Servers ›
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               </View>
 
-              <View style={styles.healthSep} />
+              {activeProfile && (
+                <>
+                  <View style={styles.divider} />
+                  <View style={[styles.rowBetween, { gap: 8 }]}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      <Text style={styles.protoTag}>{protocolBadgeText(activeProfile.config)}</Text>
+                      {livePings[activeProfile.id] > 0 && (
+                        <Text
+                          style={[
+                            styles.protoTag,
+                            {
+                              color: livePings[activeProfile.id] < 180 ? COLORS.green : COLORS.amber,
+                            },
+                          ]}
+                        >
+                          ⚡ {livePings[activeProfile.id]} ms
+                        </Text>
+                      )}
+                    </View>
+                    <Text style={[styles.chipText, { flex: 1, textAlign: 'right' }]} numberOfLines={1}>
+                      {parseEndpoint(activeProfile.config)}
+                    </Text>
+                  </View>
+                </>
+              )}
+            </View>
 
-              <View style={styles.healthItem}>
-                <Text style={styles.healthTitle}>Telegram</Text>
-                <Text
-                  style={[
-                    styles.healthVal,
-                    {
-                      color: diagRunning
-                        ? COLORS.amber
-                        : diag.checked
-                          ? diag.telegramOk ? COLORS.green : COLORS.amber
-                          : COLORS.muted,
-                    },
-                  ]}
-                >
-                  {diagRunning
-                    ? '...'
-                    : diag.checked
-                      ? diag.telegramOk ? `✓ ${diag.telegramMs}ms` : '✕ ISP Block'
-                      : connected ? 'Tap Verify' : 'Calls & Media'}
+            {/* Live App Unblock & Latency Verification Strip */}
+            <View style={[styles.card, { marginBottom: 10, paddingVertical: 11, paddingHorizontal: isCompact ? 11 : 14 }]}>
+              <View style={[styles.rowBetween, { marginBottom: 9, gap: 8 }]}>
+                <Text style={[styles.sectionEyebrow, { flex: 1 }]} numberOfLines={1}>
+                  LIVE APP &amp; STREAMING HEALTH
                 </Text>
+                <TouchableOpacity
+                  onPress={runLiveDiagnostics}
+                  disabled={diagRunning}
+                  activeOpacity={0.7}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={{ color: COLORS.accent, fontSize: 11.5, fontWeight: '700' }}>
+                    {diagRunning ? 'Testing...' : 'Verify Now ↻'}
+                  </Text>
+                </TouchableOpacity>
               </View>
 
-              <View style={styles.healthSep} />
+              <View style={styles.healthRow}>
+                <View style={styles.healthItem}>
+                  <Text style={styles.healthTitle} numberOfLines={1}>
+                    YouTube &amp; Social
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                    style={[
+                      styles.healthVal,
+                      {
+                        color: diagRunning
+                          ? COLORS.amber
+                          : diag.checked
+                            ? diag.youtubeOk ? COLORS.green : COLORS.red
+                            : COLORS.muted,
+                      },
+                    ]}
+                  >
+                    {diagRunning
+                      ? '...'
+                      : diag.checked
+                        ? diag.youtubeOk ? `✓ ${diag.youtubeMs}ms` : '✕ Blocked'
+                        : connected ? 'Tap Verify' : 'YT • FB • IG'}
+                  </Text>
+                </View>
 
-              <View style={styles.healthItem}>
-                <Text style={styles.healthTitle}>18+ &amp; All Sites</Text>
-                <Text
-                  style={[
-                    styles.healthVal,
-                    {
-                      color: diagRunning
-                        ? COLORS.amber
-                        : diag.checked
-                          ? diag.webOk ? COLORS.green : COLORS.red
-                          : COLORS.muted,
-                    },
-                  ]}
-                >
-                  {diagRunning
-                    ? '...'
-                    : diag.checked
-                      ? diag.webOk ? `✓ ${diag.webMs}ms` : '✕ Offline'
-                      : connected ? 'Tap Verify' : 'Unfiltered DNS'}
-                </Text>
+                <View style={styles.healthSep} />
+
+                <View style={styles.healthItem}>
+                  <Text style={styles.healthTitle} numberOfLines={1}>
+                    Telegram
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                    style={[
+                      styles.healthVal,
+                      {
+                        color: diagRunning
+                          ? COLORS.amber
+                          : diag.checked
+                            ? diag.telegramOk ? COLORS.green : COLORS.amber
+                            : COLORS.muted,
+                      },
+                    ]}
+                  >
+                    {diagRunning
+                      ? '...'
+                      : diag.checked
+                        ? diag.telegramOk ? `✓ ${diag.telegramMs}ms` : '✕ ISP Block'
+                        : connected ? 'Tap Verify' : 'Calls & Media'}
+                  </Text>
+                </View>
+
+                <View style={styles.healthSep} />
+
+                <View style={styles.healthItem}>
+                  <Text style={styles.healthTitle} numberOfLines={1}>
+                    18+ &amp; All Sites
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                    style={[
+                      styles.healthVal,
+                      {
+                        color: diagRunning
+                          ? COLORS.amber
+                          : diag.checked
+                            ? diag.webOk ? COLORS.green : COLORS.red
+                            : COLORS.muted,
+                      },
+                    ]}
+                  >
+                    {diagRunning
+                      ? '...'
+                      : diag.checked
+                        ? diag.webOk ? `✓ ${diag.webMs}ms` : '✕ Offline'
+                        : connected ? 'Tap Verify' : 'Unfiltered'}
+                  </Text>
+                </View>
               </View>
             </View>
-          </View>
 
-          {/* Live Throughput Meters */}
-          <View style={styles.statsRow}>
-            <View style={[styles.card, styles.statCard]}>
-              <Text style={styles.statTitle}>↓ DOWNLOAD</Text>
-              <Text style={styles.statValue}>{formatSpeed(rxSpeed)}</Text>
-              <Text style={styles.statTotal}>Session: {formatBytes(totalRx)}</Text>
-            </View>
-            <View style={[styles.card, styles.statCard]}>
-              <Text style={styles.statTitle}>↑ UPLOAD</Text>
-              <Text style={styles.statValue}>{formatSpeed(txSpeed)}</Text>
-              <Text style={styles.statTotal}>Session: {formatBytes(totalTx)}</Text>
+            {/* Live Throughput Meters */}
+            <View style={styles.statsRow}>
+              <View style={[styles.card, styles.statCard, isCompact && { padding: 11 }]}>
+                <Text style={styles.statTitle} numberOfLines={1}>
+                  ↓ DOWNLOAD
+                </Text>
+                <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+                  {formatSpeed(rxSpeed)}
+                </Text>
+                <Text style={styles.statTotal} numberOfLines={1}>
+                  Session: {formatBytes(totalRx)}
+                </Text>
+              </View>
+              <View style={[styles.card, styles.statCard, isCompact && { padding: 11 }]}>
+                <Text style={styles.statTitle} numberOfLines={1}>
+                  ↑ UPLOAD
+                </Text>
+                <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+                  {formatSpeed(txSpeed)}
+                </Text>
+                <Text style={styles.statTotal} numberOfLines={1}>
+                  Session: {formatBytes(totalTx)}
+                </Text>
+              </View>
             </View>
           </View>
         </ScrollView>
       )}
 
-      {/* TAB 2: SERVERS */}
+      {/* TAB 2: SERVERS (Responsive 2-Row Toolbar — Zero Clipping on 320dp–430dp Phones) */}
       {tab === 'servers' && (
-        <View style={styles.contentFixed}>
-          <View style={[styles.rowBetween, { marginBottom: 10 }]}>
-            <Text style={styles.pageTitle}>Locations ({filteredProfiles.length})</Text>
-            <View style={{ flexDirection: 'row', gap: 6 }}>
+        <View style={[styles.contentFixed, { paddingHorizontal: isCompact ? 12 : 16 }]}>
+          <View style={[styles.responsiveShell, { flex: 1 }]}>
+            <View style={[styles.rowBetween, { marginBottom: 9, gap: 8 }]}>
+              <Text style={[styles.pageTitle, { flex: 1, minWidth: 0 }]} numberOfLines={1}>
+                Locations ({filteredProfiles.length})
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <TouchableOpacity
+                  disabled={scanningPings || loadingFree}
+                  style={styles.btnSecondarySm}
+                  onPress={() => scanServerPings(profiles, false)}
+                  activeOpacity={0.8}
+                >
+                  <Text style={{ color: COLORS.green, fontWeight: '800', fontSize: 11.5 }}>
+                    {scanningPings ? 'Pinging...' : '⚡ Ping'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  disabled={loadingFree}
+                  style={styles.btnSecondarySm}
+                  onPress={() => refreshAllServersAndConnect(false)}
+                  activeOpacity={0.8}
+                >
+                  <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 11.5 }}>
+                    {loadingFree ? 'Loading...' : '↻ Refresh'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 6, marginBottom: 9, alignItems: 'center' }}>
+              <TextInput
+                style={[styles.input, { flex: 1, minWidth: 0, marginTop: 0, minHeight: 40, paddingVertical: 8 }]}
+                placeholder="Search US, Germany, Europe, Asia..."
+                placeholderTextColor={COLORS.muted}
+                value={serverSearch}
+                onChangeText={setServerSearch}
+              />
               <TouchableOpacity
-                disabled={scanningPings || loadingFree}
-                style={styles.btnSecondarySm}
-                onPress={() => scanServerPings(profiles, false)}
+                style={[styles.btnSecondarySm, { minHeight: 40, justifyContent: 'center' }]}
+                onPress={openQrScanner}
+                activeOpacity={0.8}
               >
-                <Text style={{ color: COLORS.green, fontWeight: '800', fontSize: 11.5 }}>
-                  {scanningPings ? 'Pinging...' : '⚡ Ping'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                disabled={loadingFree}
-                style={styles.btnSecondarySm}
-                onPress={() => refreshAllServersAndConnect(false)}
-              >
-                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 11.5 }}>
-                  {loadingFree ? '...' : '↻ Refresh'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.btnSecondarySm} onPress={openQrScanner}>
                 <Text style={{ color: COLORS.text, fontWeight: '700', fontSize: 11.5 }}>📷 QR</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.btnPrimarySm} onPress={() => openEditor()}>
+              <TouchableOpacity
+                style={[styles.btnPrimarySm, { minHeight: 40, justifyContent: 'center' }]}
+                onPress={() => openEditor()}
+                activeOpacity={0.8}
+              >
                 <Text style={styles.btnPrimaryTextSm}>+ Add</Text>
               </TouchableOpacity>
             </View>
-          </View>
 
-          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, alignItems: 'center' }}>
-            <TextInput
-              style={[styles.input, { flex: 1, marginTop: 0, paddingVertical: 8 }]}
-              placeholder="Search US, Germany, Europe, Asia, IP..."
-              placeholderTextColor={COLORS.muted}
-              value={serverSearch}
-              onChangeText={setServerSearch}
-            />
-            <TouchableOpacity
-              disabled={loadingFree}
-              style={[styles.btnSecondarySm, { paddingVertical: 9 }]}
-              onPress={() => refreshWarpIdentity(false)}
-            >
-              <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 11.5 }}>
-                🚀 WARP+
-              </Text>
-            </TouchableOpacity>
-          </View>
+            <View style={{ marginBottom: 10 }}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 7, paddingRight: 6 }}
+              >
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'fastest', label: '⚡ Fastest' },
+                  { id: 'americas', label: '🇺🇸 US & CA' },
+                  { id: 'europe', label: '🇪🇺 Europe / DE' },
+                  { id: 'asia', label: '🌏 Asia' },
+                  { id: 'warp', label: '🚀 WARP+ & VPS' },
+                ].map((f) => {
+                  const active = serverFilter === f.id;
+                  return (
+                    <TouchableOpacity
+                      key={f.id}
+                      onPress={() => {
+                        setServerFilter(f.id);
+                        if (f.id === 'fastest' && Object.keys(livePings).length === 0) {
+                          scanServerPings(profiles, false);
+                        }
+                      }}
+                      style={[styles.filterChipScroll, active && styles.filterChipActive]}
+                    >
+                      <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                        {f.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+                <TouchableOpacity
+                  disabled={loadingFree}
+                  onPress={() => refreshWarpIdentity(false)}
+                  style={[styles.filterChipScroll, { borderColor: 'rgba(0,210,180,0.4)' }]}
+                >
+                  <Text style={[styles.filterChipText, { color: COLORS.accent }]}>
+                    + New WARP+
+                  </Text>
+                </TouchableOpacity>
+              </ScrollView>
+            </View>
 
-          <View style={{ marginBottom: 10 }}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 7, paddingRight: 6 }}
-            >
-              {[
-                { id: 'all', label: 'All' },
-                { id: 'fastest', label: '⚡ Fastest' },
-                { id: 'americas', label: '🇺🇸 US & CA' },
-                { id: 'europe', label: '🇪🇺 Europe' },
-                { id: 'asia', label: '🌏 Asia' },
-                { id: 'warp', label: '🚀 WARP+ & VPS' },
-              ].map((f) => {
-                const active = serverFilter === f.id;
+            <FlatList
+              data={filteredProfiles}
+              keyExtractor={(item) => item.id}
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={{ paddingBottom: 16 }}
+              ListEmptyComponent={
+                <View style={{ alignItems: 'center', marginTop: 40, paddingHorizontal: 16 }}>
+                  <Text style={styles.serverName}>No Matching Servers</Text>
+                  <Text style={[styles.serverMeta, { textAlign: 'center', marginTop: 6 }]}>
+                    Tap &quot;↻ Refresh&quot; or switch filter to &quot;All&quot; to see US, Europe / Germany Hub, Canada &amp; Asia servers.
+                  </Text>
+                </View>
+              }
+              renderItem={({ item }) => {
+                const isSelected = activeProfile?.id === item.id;
+                const isLive = isSelected && connected;
+                const itemPing = livePings[item.id];
                 return (
                   <TouchableOpacity
-                    key={f.id}
-                    onPress={() => {
-                      setServerFilter(f.id);
-                      if (f.id === 'fastest' && Object.keys(livePings).length === 0) {
-                        scanServerPings(profiles, false);
-                      }
+                    disabled={busy}
+                    style={[
+                      styles.card,
+                      { marginBottom: 9, padding: isCompact ? 11 : 13 },
+                      isSelected && { borderColor: COLORS.accent },
+                    ]}
+                    onPress={async () => {
+                      await persistProfiles(profiles, item.id);
+                      setTab('connect');
+                      await connectWithEngine(item, 'smart');
                     }}
-                    style={[styles.filterChipScroll, active && styles.filterChipActive]}
+                    activeOpacity={0.82}
                   >
-                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                      {f.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-
-          <FlatList
-            data={filteredProfiles}
-            keyExtractor={(item) => item.id}
-            showsVerticalScrollIndicator={false}
-            ListEmptyComponent={
-              <View style={{ alignItems: 'center', marginTop: 44 }}>
-                <Text style={styles.serverName}>No Matching Servers</Text>
-                <Text style={[styles.serverMeta, { textAlign: 'center', marginTop: 6 }]}>
-                  Tap &quot;↻ Refresh&quot; to load US, Europe (NL/FR/DE/RO/CH), Canada &amp; Asia servers.
-                </Text>
-              </View>
-            }
-            renderItem={({ item }) => {
-              const isSelected = activeProfile?.id === item.id;
-              const isLive = isSelected && connected;
-              const itemPing = livePings[item.id];
-              return (
-                <TouchableOpacity
-                  disabled={busy}
-                  style={[
-                    styles.card,
-                    { marginBottom: 10, padding: 13 },
-                    isSelected && { borderColor: COLORS.accent },
-                  ]}
-                  onPress={async () => {
-                    await persistProfiles(profiles, item.id);
-                    setTab('connect');
-                    // Commercial 1-tap hot-switch: connect immediately!
-                    await connectWithEngine(item, 'smart');
-                  }}
-                  activeOpacity={0.82}
-                >
-                  <View style={styles.rowBetween}>
-                    <View style={{ flex: 1, paddingRight: 8 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Text style={[styles.serverName, { flexShrink: 1 }]} numberOfLines={1}>
+                    <View style={[styles.rowBetween, { alignItems: 'flex-start', gap: 8 }]}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={styles.serverName} numberOfLines={1}>
                           {countryFlag(item.countryCode)} {item.name}
                         </Text>
-                      </View>
-                      <Text style={styles.serverMeta} numberOfLines={1}>
-                        {item.region}
-                      </Text>
-                    </View>
-
-                    <View style={{ alignItems: 'flex-end', gap: 6 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                        {typeof itemPing === 'number' && itemPing > 0 && (
-                          <Text
-                            style={[
-                              styles.protoTag,
-                              {
-                                color:
-                                  itemPing < 175
-                                    ? COLORS.green
-                                    : itemPing < 310
-                                      ? COLORS.amber
-                                      : COLORS.red,
-                              },
-                            ]}
-                          >
-                            ⚡ {itemPing} ms
-                          </Text>
-                        )}
-                        {itemPing === -1 && (
-                          <Text style={[styles.protoTag, { color: COLORS.red }]}>Offline</Text>
-                        )}
-                        <Text style={[styles.protoTag, isLive && { backgroundColor: COLORS.accent, color: '#05221D' }]}>
-                          {isLive ? '● LIVE' : protocolBadgeText(item.config)}
+                        <Text style={styles.serverMeta} numberOfLines={1}>
+                          {item.region}
                         </Text>
                       </View>
-                      {!isLive && (
-                        <View style={{ flexDirection: 'row', gap: 10 }}>
-                          <TouchableOpacity onPress={() => openEditor(item)}>
-                            <Text style={{ color: COLORS.muted, fontSize: 11.5, fontWeight: '600' }}>Edit</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity onPress={() => deleteServer(item)}>
-                            <Text style={{ color: COLORS.red, fontSize: 11.5, fontWeight: '600' }}>Delete</Text>
-                          </TouchableOpacity>
+
+                      <View style={{ alignItems: 'flex-end', gap: 6, flexShrink: 0 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                          {typeof itemPing === 'number' && itemPing > 0 && (
+                            <Text
+                              style={[
+                                styles.protoTag,
+                                {
+                                  color:
+                                    itemPing < 175
+                                      ? COLORS.green
+                                      : itemPing < 310
+                                        ? COLORS.amber
+                                        : COLORS.red,
+                                },
+                              ]}
+                            >
+                              ⚡ {itemPing} ms
+                            </Text>
+                          )}
+                          {itemPing === -1 && (
+                            <Text style={[styles.protoTag, { color: COLORS.red }]}>Offline</Text>
+                          )}
+                          <Text style={[styles.protoTag, isLive && { backgroundColor: COLORS.accent, color: '#05221D' }]}>
+                            {isLive ? '● LIVE' : protocolBadgeText(item.config)}
+                          </Text>
                         </View>
-                      )}
+                        {!isLive && (
+                          <View style={{ flexDirection: 'row', gap: 12 }}>
+                            <TouchableOpacity
+                              onPress={() => openEditor(item)}
+                              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                            >
+                              <Text style={{ color: COLORS.muted, fontSize: 11.5, fontWeight: '600' }}>Edit</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              onPress={() => deleteServer(item)}
+                              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                            >
+                              <Text style={{ color: COLORS.red, fontSize: 11.5, fontWeight: '600' }}>Delete</Text>
+                            </TouchableOpacity>
+                          </View>
+                        )}
+                      </View>
                     </View>
-                  </View>
-                </TouchableOpacity>
-              );
-            }}
-          />
+                  </TouchableOpacity>
+                );
+              }}
+            />
+          </View>
         </View>
       )}
 
       {/* TAB 3: SETTINGS & DIAGNOSTICS */}
       {tab === 'settings' && (
-        <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-          <Text style={[styles.pageTitle, { marginBottom: 12 }]}>Settings &amp; Protection</Text>
+        <ScrollView
+          contentContainerStyle={[styles.content, { paddingHorizontal: isCompact ? 12 : 16 }]}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.responsiveShell}>
+            <Text style={[styles.pageTitle, { marginBottom: 12 }]}>Settings &amp; Protection</Text>
 
-          <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>TUNNEL &amp; UNBLOCK ENGINE</Text>
+            <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>TUNNEL &amp; UNBLOCK ENGINE</Text>
 
-          <TouchableOpacity
-            style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
-            onPress={async () => {
-              const next = dnsMode === 'adblock' ? 'cloudflare' : 'adblock';
-              setDnsMode(next);
-              await AsyncStorage.setItem(DNS_MODE_KEY, next);
-            }}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>
-                DNS: {dnsMode === 'adblock' ? 'Unfiltered + AdBlock' : 'Cloudflare 1.1.1.1 Fast'}
-              </Text>
-              <Text style={styles.serverMeta}>
-                {dnsMode === 'adblock'
-                  ? 'Blocks popup ads on 18+ sites while keeping Telegram & all sites open'
-                  : 'Fastest global 1.1.1.1 encrypted DNS for YouTube 4K & low ping'}
-              </Text>
-            </View>
-            <Text style={styles.switchText}>Switch ›</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
-            onPress={openSplitTunnel}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Split Tunneling (Per-App Bypass)</Text>
-              <Text style={styles.serverMeta}>
-                {excludedApps.length === 0
-                  ? 'All apps protected (YouTube, Telegram, Chrome & all apps use VPN)'
-                  : `${excludedApps.length} app(s) excluded from VPN`}
-              </Text>
-            </View>
-            <Text style={styles.switchText}>Manage ›</Text>
-          </TouchableOpacity>
-
-          <View style={[styles.card, styles.rowBetween, { marginBottom: 16 }]}>
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Auto-Reconnect Watchdog</Text>
-              <Text style={styles.serverMeta}>
-                Automatically heals tunnel on Wi-Fi / 4G SIM handoffs
-              </Text>
-            </View>
-            <Switch
-              value={autoReconnect}
-              onValueChange={async (v) => {
-                setAutoReconnect(v);
-                await AsyncStorage.setItem(AUTO_RECONNECT_KEY, String(v));
+            <TouchableOpacity
+              style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
+              onPress={async () => {
+                const next = dnsMode === 'adblock' ? 'cloudflare' : 'adblock';
+                setDnsMode(next);
+                await AsyncStorage.setItem(DNS_MODE_KEY, next);
               }}
-              trackColor={{ false: '#273248', true: COLORS.accent }}
-              thumbColor="#fff"
-            />
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>
+                  DNS: {dnsMode === 'adblock' ? 'Unfiltered + AdBlock' : 'Cloudflare 1.1.1.1 Fast'}
+                </Text>
+                <Text style={styles.serverMeta}>
+                  {dnsMode === 'adblock'
+                    ? 'Blocks popup ads on 18+ sites while keeping Telegram & all sites open'
+                    : 'Fastest global 1.1.1.1 encrypted DNS for YouTube 4K & low ping'}
+                </Text>
+              </View>
+              <Text style={styles.switchText}>Switch ›</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
+              onPress={openSplitTunnel}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Split Tunneling (Per-App Bypass)</Text>
+                <Text style={styles.serverMeta}>
+                  {excludedApps.length === 0
+                    ? 'All apps protected (YouTube, Telegram, Chrome & all apps use VPN)'
+                    : `${excludedApps.length} app(s) excluded from VPN`}
+                </Text>
+              </View>
+              <Text style={styles.switchText}>Manage ›</Text>
+            </TouchableOpacity>
+
+            <View style={[styles.card, styles.rowBetween, { marginBottom: 16 }]}>
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Auto-Reconnect Watchdog</Text>
+                <Text style={styles.serverMeta}>
+                  Automatically heals tunnel on Wi-Fi / 4G SIM handoffs
+                </Text>
+              </View>
+              <Switch
+                value={autoReconnect}
+                onValueChange={async (v) => {
+                  setAutoReconnect(v);
+                  await AsyncStorage.setItem(AUTO_RECONNECT_KEY, String(v));
+                }}
+                trackColor={{ false: '#273248', true: COLORS.accent }}
+                thumbColor="#fff"
+              />
+            </View>
+
+            <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>BACKGROUND ANTI-KILL LOCK</Text>
+
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                { marginBottom: 10 },
+                batteryOptimized && { borderColor: COLORS.amber },
+              ]}
+              onPress={async () => {
+                if (VpnModule?.requestBatteryExemption) {
+                  await VpnModule.requestBatteryExemption();
+                  setTimeout(async () => {
+                    try {
+                      setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
+                    } catch {
+                      // ignore
+                    }
+                  }, 1500);
+                }
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Battery Unrestricted Mode</Text>
+                <Text style={styles.serverMeta}>
+                  {batteryOptimized
+                    ? 'Recommended: Tap to allow unrestricted background battery for MyVPN'
+                    : 'Active ✓ Android will never put MyVPN to sleep during YouTube'}
+                </Text>
+              </View>
+              <Text style={{ color: batteryOptimized ? COLORS.amber : COLORS.green, fontWeight: '700', fontSize: 12 }}>
+                {batteryOptimized ? 'Allow ›' : 'Active ✓'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.card, styles.rowBetween, { marginBottom: 16 }]}
+              onPress={() => VpnModule?.openVpnSettings && VpnModule.openVpnSettings()}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Android Always-On VPN Lock</Text>
+                <Text style={styles.serverMeta}>
+                  Open system VPN settings &amp; enable &quot;Always-on VPN&quot; on Infinix/Xiaomi/Vivo
+                </Text>
+              </View>
+              <Text style={styles.switchText}>Open ›</Text>
+            </TouchableOpacity>
+
+            <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>REPAIR &amp; UPDATES</Text>
+
+            <TouchableOpacity
+              style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
+              disabled={loadingFree}
+              onPress={() => refreshAllServersAndConnect(true)}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Repair &amp; Auto-Tune Connection</Text>
+                <Text style={styles.serverMeta}>
+                  Loads fresh US, Europe/Germany Hub &amp; Asia servers and verifies YouTube fast
+                </Text>
+              </View>
+              <Text style={styles.switchText}>{loadingFree ? '...' : 'Repair ›'}</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
+              onPress={() => checkForUpdates(true)}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>App Version (v{APP_VERSION})</Text>
+                <Text style={styles.serverMeta}>Tap to check GitHub Releases for new APK updates</Text>
+              </View>
+              <Text style={styles.switchText}>Check ↻</Text>
+            </TouchableOpacity>
           </View>
-
-          <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>BACKGROUND ANTI-KILL LOCK</Text>
-
-          <TouchableOpacity
-            style={[
-              styles.card,
-              styles.rowBetween,
-              { marginBottom: 10 },
-              batteryOptimized && { borderColor: COLORS.amber },
-            ]}
-            onPress={async () => {
-              if (VpnModule?.requestBatteryExemption) {
-                await VpnModule.requestBatteryExemption();
-                setTimeout(async () => {
-                  try {
-                    setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
-                  } catch {
-                    // ignore
-                  }
-                }, 1500);
-              }
-            }}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Battery Unrestricted Mode</Text>
-              <Text style={styles.serverMeta}>
-                {batteryOptimized
-                  ? 'Recommended: Tap to allow unrestricted background battery for MyVPN'
-                  : 'Active ✓ Android will never put MyVPN to sleep during YouTube'}
-              </Text>
-            </View>
-            <Text style={{ color: batteryOptimized ? COLORS.amber : COLORS.green, fontWeight: '700', fontSize: 12 }}>
-              {batteryOptimized ? 'Allow ›' : 'Active ✓'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.card, styles.rowBetween, { marginBottom: 16 }]}
-            onPress={() => VpnModule?.openVpnSettings && VpnModule.openVpnSettings()}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Android Always-On VPN Lock</Text>
-              <Text style={styles.serverMeta}>
-                Open system VPN settings &amp; enable &quot;Always-on VPN&quot; on Infinix/Xiaomi/Vivo
-              </Text>
-            </View>
-            <Text style={styles.switchText}>Open ›</Text>
-          </TouchableOpacity>
-
-          <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>REPAIR &amp; UPDATES</Text>
-
-          <TouchableOpacity
-            style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
-            disabled={loadingFree}
-            onPress={() => refreshAllServersAndConnect(true)}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>Repair &amp; Auto-Tune Connection</Text>
-              <Text style={styles.serverMeta}>
-                Generates fresh MTU-1280 Dual-Stack WARP+ &amp; TCP-443 servers and verifies YouTube
-              </Text>
-            </View>
-            <Text style={styles.switchText}>{loadingFree ? '...' : 'Repair ›'}</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
-            onPress={() => checkForUpdates(true)}
-            activeOpacity={0.8}
-          >
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.serverName}>App Version (v{APP_VERSION})</Text>
-              <Text style={styles.serverMeta}>Tap to check GitHub &amp; Singapore mirror for new APK updates</Text>
-            </View>
-            <Text style={styles.switchText}>Check ↻</Text>
-          </TouchableOpacity>
         </ScrollView>
       )}
 
       {/* Commercial 3-Tab Bottom Bar */}
-      <View style={styles.bottomNav}>
-        {[
-          { id: 'connect', label: '🛡 Connect' },
-          { id: 'servers', label: '🌐 Locations' },
-          { id: 'settings', label: '⚙️ Settings' },
-        ].map((nav) => {
-          const active = tab === nav.id;
-          return (
-            <TouchableOpacity
-              key={nav.id}
-              style={styles.navItem}
-              onPress={() => setTab(nav.id)}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.navText, active && styles.navTextActive]}>{nav.label}</Text>
-              {active && <View style={styles.navIndicator} />}
-            </TouchableOpacity>
-          );
-        })}
+      <View style={styles.bottomNavOuter}>
+        <View style={styles.bottomNav}>
+          {[
+            { id: 'connect', label: '🛡 Connect' },
+            { id: 'servers', label: '🌐 Locations' },
+            { id: 'settings', label: '⚙️ Settings' },
+          ].map((nav) => {
+            const active = tab === nav.id;
+            return (
+              <TouchableOpacity
+                key={nav.id}
+                style={styles.navItem}
+                onPress={() => setTab(nav.id)}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[styles.navText, active && styles.navTextActive]}
+                  numberOfLines={1}
+                >
+                  {nav.label}
+                </Text>
+                {active && <View style={styles.navIndicator} />}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
       </View>
 
-      {/* Server Editor Modal */}
+      {/* Server Editor Modal (Keyboard-Aware for Small Phones) */}
       <Modal visible={editorVisible} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modal}>
-            <Text style={styles.pageTitle}>{editId ? 'Edit Server' : 'Add Custom Server'}</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="Server Name (e.g. My Stealth VPS)"
-              placeholderTextColor={COLORS.muted}
-              value={editName}
-              onChangeText={setEditName}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="Region / Tag (e.g. SG • TLS 443)"
-              placeholderTextColor={COLORS.muted}
-              value={editRegion}
-              onChangeText={setEditRegion}
-            />
-            <TextInput
-              style={[styles.input, { height: 140, textAlignVertical: 'top', fontFamily: 'monospace' }]}
-              placeholder="Paste WireGuard (.conf), # wg-tls: Stealth, or OpenVPN (.ovpn)"
-              placeholderTextColor={COLORS.muted}
-              multiline
-              value={editConfig}
-              onChangeText={setEditConfig}
-            />
-            <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
-              <TouchableOpacity
-                style={[styles.btnSecondarySm, { flex: 1, paddingVertical: 11 }]}
-                onPress={() => setEditorVisible(false)}
-              >
-                <Text style={{ color: COLORS.muted, fontWeight: '600', textAlign: 'center' }}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.btnPrimarySm, { flex: 2, paddingVertical: 11 }]}
-                onPress={saveServer}
-              >
-                <Text style={[styles.btnPrimaryTextSm, { textAlign: 'center', fontSize: 13 }]}>Save Server</Text>
-              </TouchableOpacity>
-            </View>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalBackdrop}
+        >
+          <View style={[styles.modal, { width: '100%', maxWidth: 480, alignSelf: 'center', maxHeight: '88%' }]}>
+            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+              <Text style={styles.pageTitle}>{editId ? 'Edit Server' : 'Add Custom Server'}</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Server Name (e.g. My Stealth VPS)"
+                placeholderTextColor={COLORS.muted}
+                value={editName}
+                onChangeText={setEditName}
+              />
+              <TextInput
+                style={styles.input}
+                placeholder="Region / Tag (e.g. DE • TCP 443)"
+                placeholderTextColor={COLORS.muted}
+                value={editRegion}
+                onChangeText={setEditRegion}
+              />
+              <TextInput
+                style={[styles.input, { height: isCompact ? 115 : 140, textAlignVertical: 'top', fontFamily: 'monospace' }]}
+                placeholder="Paste WireGuard (.conf), # wg-tls: Stealth, or OpenVPN (.ovpn)"
+                placeholderTextColor={COLORS.muted}
+                multiline
+                value={editConfig}
+                onChangeText={setEditConfig}
+              />
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                <TouchableOpacity
+                  style={[styles.btnSecondarySm, { flex: 1, paddingVertical: 11 }]}
+                  onPress={() => setEditorVisible(false)}
+                >
+                  <Text style={{ color: COLORS.muted, fontWeight: '600', textAlign: 'center' }}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btnPrimarySm, { flex: 2, paddingVertical: 11 }]}
+                  onPress={saveServer}
+                >
+                  <Text style={[styles.btnPrimaryTextSm, { textAlign: 'center', fontSize: 13 }]}>Save Server</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Split Tunneling Modal */}
       <Modal visible={splitVisible} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modal, { maxHeight: '84%' }]}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalBackdrop}
+        >
+          <View style={[styles.modal, { width: '100%', maxWidth: 480, alignSelf: 'center', maxHeight: '86%' }]}>
             <View style={[styles.rowBetween, { marginBottom: 8 }]}>
               <Text style={styles.pageTitle}>Split Tunneling</Text>
-              <TouchableOpacity onPress={() => setSplitVisible(false)}>
+              <TouchableOpacity
+                onPress={() => setSplitVisible(false)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
                 <Text style={{ color: COLORS.accent, fontWeight: '700' }}>Done</Text>
               </TouchableOpacity>
             </View>
@@ -2162,6 +2347,7 @@ export default function App() {
                     a.packageName.toLowerCase().includes(appSearch.toLowerCase())
                 )}
                 keyExtractor={(item) => item.packageName}
+                keyboardShouldPersistTaps="handled"
                 renderItem={({ item }) => {
                   const bypassed = excludedApps.includes(item.packageName);
                   return (
@@ -2171,9 +2357,13 @@ export default function App() {
                         { paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: COLORS.border },
                       ]}
                     >
-                      <View style={{ flex: 1, paddingRight: 10 }}>
-                        <Text style={{ color: COLORS.text, fontSize: 13.5, fontWeight: '600' }}>{item.label}</Text>
-                        <Text style={{ color: COLORS.muted, fontSize: 11 }}>{item.packageName}</Text>
+                      <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                        <Text style={{ color: COLORS.text, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
+                          {item.label}
+                        </Text>
+                        <Text style={{ color: COLORS.muted, fontSize: 11 }} numberOfLines={1}>
+                          {item.packageName}
+                        </Text>
                       </View>
                       <Switch
                         value={bypassed}
@@ -2187,7 +2377,7 @@ export default function App() {
               />
             )}
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* QR Scanner Modal */}
@@ -2210,7 +2400,7 @@ export default function App() {
       {/* Auto-Update Modal */}
       <Modal visible={!!updateInfo} transparent animationType="fade">
         <View style={styles.modalBackdrop}>
-          <View style={[styles.modal, { alignItems: 'center' }]}>
+          <View style={[styles.modal, { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center' }]}>
             <Text style={[styles.pageTitle, { marginBottom: 6 }]}>
               Update Available ({updateInfo?.tag})
             </Text>
@@ -2261,20 +2451,33 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bg,
     paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight || 28 : 0,
   },
+  headerOuter: {
+    width: '100%',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(34,47,72,0.55)',
+  },
   header: {
+    width: '100%',
+    maxWidth: 560,
+    alignSelf: 'center',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 18,
-    paddingVertical: 11,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(34,47,72,0.55)',
+    paddingVertical: 10,
+    gap: 10,
   },
-  brand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  logo: { width: 30, height: 30, borderRadius: 7 },
+  responsiveShell: {
+    width: '100%',
+    maxWidth: 560,
+    alignSelf: 'center',
+  },
+  brand: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  logo: { width: 30, height: 30, borderRadius: 7, flexShrink: 0 },
   brandText: { color: COLORS.text, fontSize: 17, fontWeight: '800', letterSpacing: 0.2 },
   versionSub: { color: COLORS.muted, fontSize: 10.5, fontFamily: 'monospace' },
   statusBadge: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -2287,7 +2490,7 @@ const styles = StyleSheet.create({
   dot: { width: 7, height: 7, borderRadius: 4 },
   statusBadgeText: { fontSize: 10, fontWeight: '800', letterSpacing: 0.8 },
   content: { flexGrow: 1, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 22 },
-  contentFixed: { flex: 1, paddingHorizontal: 16, paddingTop: 12 },
+  contentFixed: { flex: 1, paddingHorizontal: 16, paddingTop: 11 },
   alertBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2312,7 +2515,9 @@ const styles = StyleSheet.create({
   },
   modeBtn: {
     flex: 1,
+    minHeight: 38,
     paddingVertical: 8,
+    paddingHorizontal: 4,
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2337,9 +2542,9 @@ const styles = StyleSheet.create({
   },
   powerWrap: { alignItems: 'center', paddingVertical: 14 },
   powerRing: {
-    width: 176,
-    height: 176,
-    borderRadius: 88,
+    width: 172,
+    height: 172,
+    borderRadius: 86,
     backgroundColor: 'rgba(148,163,184,0.06)',
     borderWidth: 1,
     borderColor: 'rgba(148,163,184,0.14)',
@@ -2355,9 +2560,9 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(251,191,36,0.38)',
   },
   powerBtn: {
-    width: 138,
-    height: 138,
-    borderRadius: 69,
+    width: 134,
+    height: 134,
+    borderRadius: 67,
     backgroundColor: COLORS.surface,
     borderWidth: 2,
     borderColor: '#334155',
@@ -2410,19 +2615,23 @@ const styles = StyleSheet.create({
   serverName: { color: COLORS.text, fontSize: 14.5, fontWeight: '700' },
   serverMeta: { color: COLORS.muted, fontSize: 11.5, marginTop: 2 },
   hopBtn: {
+    minHeight: 38,
+    justifyContent: 'center',
     backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 8,
   },
   hopBtnText: { color: COLORS.text, fontSize: 11.5, fontWeight: '700' },
   changeBtn: {
+    minHeight: 38,
+    justifyContent: 'center',
     backgroundColor: COLORS.accentSoft,
     borderWidth: 1,
     borderColor: 'rgba(0,210,180,0.35)',
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 8,
   },
@@ -2438,7 +2647,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     overflow: 'hidden',
   },
-  switchText: { color: COLORS.accent, fontSize: 12, fontWeight: '700' },
+  switchText: { color: COLORS.accent, fontSize: 12, fontWeight: '700', flexShrink: 0 },
   divider: { height: 1, backgroundColor: COLORS.border, marginVertical: 10 },
   chipText: { color: COLORS.muted, fontSize: 11.5, fontFamily: 'monospace' },
   healthRow: {
@@ -2450,30 +2659,34 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
     paddingVertical: 9,
-    paddingHorizontal: 8,
+    paddingHorizontal: 6,
   },
-  healthItem: { flex: 1, alignItems: 'center' },
+  healthItem: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: 3 },
   healthSep: { width: 1, height: 24, backgroundColor: COLORS.border },
   healthTitle: { color: COLORS.muted, fontSize: 10.5, fontWeight: '600' },
-  healthVal: { fontSize: 12, fontWeight: '800', marginTop: 3, fontFamily: 'monospace' },
+  healthVal: { fontSize: 11.5, fontWeight: '800', marginTop: 3, fontFamily: 'monospace' },
   statsRow: { flexDirection: 'row', gap: 10 },
-  statCard: { flex: 1, padding: 13 },
+  statCard: { flex: 1, minWidth: 0, padding: 13 },
   statTitle: { fontSize: 10.5, fontWeight: '800', color: COLORS.muted, letterSpacing: 0.6 },
   statValue: { fontSize: 16.5, fontWeight: '700', color: COLORS.text, marginTop: 6, fontFamily: 'monospace' },
   statTotal: { fontSize: 11.5, color: COLORS.muted, marginTop: 3 },
   pageTitle: { color: COLORS.text, fontSize: 18, fontWeight: '800' },
   btnPrimarySm: {
+    minHeight: 38,
+    justifyContent: 'center',
     backgroundColor: COLORS.accent,
-    paddingHorizontal: 11,
+    paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 9,
   },
   btnPrimaryTextSm: { color: '#05221D', fontWeight: '800', fontSize: 11.5 },
   btnSecondarySm: {
+    minHeight: 38,
+    justifyContent: 'center',
     backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 8,
     borderRadius: 9,
   },
@@ -2488,6 +2701,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   filterChipScroll: {
+    minHeight: 36,
+    justifyContent: 'center',
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 8,
@@ -2502,12 +2717,18 @@ const styles = StyleSheet.create({
   },
   filterChipText: { color: COLORS.muted, fontSize: 11.5, fontWeight: '700' },
   filterChipTextActive: { color: COLORS.accent },
-  bottomNav: {
-    flexDirection: 'row',
-    height: 58,
+  bottomNavOuter: {
+    width: '100%',
     backgroundColor: COLORS.surface,
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
+  },
+  bottomNav: {
+    width: '100%',
+    maxWidth: 560,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    height: 58,
   },
   navItem: { flex: 1, alignItems: 'center', justifyContent: 'center', position: 'relative' },
   navText: { color: COLORS.muted, fontSize: 12.5, fontWeight: '700' },
@@ -2524,14 +2745,14 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: 'rgba(5,8,15,0.82)',
     justifyContent: 'center',
-    padding: 18,
+    padding: 16,
   },
   modal: {
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
     borderRadius: 16,
-    padding: 18,
+    padding: 16,
   },
   input: {
     backgroundColor: COLORS.bg,
