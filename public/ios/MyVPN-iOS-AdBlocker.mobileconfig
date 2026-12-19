@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>DNSSettings</key>
+      <dict>
+        <key>DNSProtocol</key>
+        <string>HTTPS</string>
+        <key>ServerAddresses</key>
+        <array>
+          <string>94.140.14.14</string>
+          <string>94.140.15.15</string>
+          <string>2a10:50c0::ad1:ff</string>
+          <string>2a10:50c0::ad2:ff</string>
+        </array>
+        <key>ServerURL</key>
+        <string>https://dns.adguard-dns.com/dns-query</string>
+      </dict>
+      <key>OnDemandRules</key>
+      <array>
+        <dict>
+          <key>Action</key>
+          <string>Connect</string>
+        </dict>
+      </array>
+      <key>PayloadDescription</key>
+      <string>System-wide iPhone &amp; iPad Encrypted AdGuard DoH AdBlocker — blocks MovieBox, AdMob, AppLovin, Unity, TopOn, and website popup ads.</string>
+      <key>PayloadDisplayName</key>
+      <string>MyVPN iOS MovieBox &amp; App AdBlocker</string>
+      <key>PayloadIdentifier</key>
+      <string>com.example.myvpn.ios.dns.adblock</string>
+      <key>PayloadType</key>
+      <string>com.apple.dnsSettings.managed</string>
+      <key>PayloadUUID</key>
+      <string>3D82B6C4-1E59-4A72-B901-6C4E2F18A7D2</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>ProhibitDisablement</key>
+      <false/>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>MyVPN Native iOS System-Wide AdBlocker (Encrypted AdGuard DNS-over-HTTPS) for MovieBox, apps, and Safari on iOS 14+.</string>
+  <key>PayloadDisplayName</key>
+  <string>MyVPN iOS MovieBox &amp; App AdBlocker</string>
+  <key>PayloadIdentifier</key>
+  <string>com.example.myvpn.ios.profile.adblock</string>
+  <key>PayloadOrganization</key>
+  <string>MyVPN Personal Suite</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>7A9F4B1E-6C20-4B8E-9D31-8F52E104C9A1</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>

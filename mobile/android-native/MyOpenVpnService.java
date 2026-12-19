@@ -277,12 +277,13 @@ public class MyOpenVpnService extends VpnService {
             rerouteIpv6 = false;
             addedDefaultV4 = false;
 
-            // Prepend unfiltered global DNS FIRST so Telegram, WhatsApp, YouTube, Instagram, Facebook & 18+ sites
-            // never use slow or filtered volunteer LAN resolvers pushed in PUSH_REPLY
+            // Prepend strict DNS FIRST:
+            // - AdBlock ON: ONLY AdGuard AdBlock DNS (94.140.14.14 + 94.140.15.15) with ZERO 1.1.1.1 fallback so MovieBox/app ad SDKs stay blocked!
+            // - Fast Mode: Unfiltered 1.1.1.1 + 8.8.8.8
             try {
                 if (useAdblockDns) {
                     builder.addDnsServer("94.140.14.14");
-                    builder.addDnsServer("1.1.1.1");
+                    builder.addDnsServer("94.140.15.15");
                 } else {
                     builder.addDnsServer("1.1.1.1");
                     builder.addDnsServer("8.8.8.8");
@@ -365,6 +366,10 @@ public class MyOpenVpnService extends VpnService {
         @Override
         public boolean tun_builder_add_dns_server(String address, boolean ipv6) {
             if (builder == null || address == null) return true;
+            // Strict MovieBox & App AdBlock lock: NEVER allow server-pushed DNS (8.8.8.8/1.1.1.1) to bypass AdGuard AdBlock!
+            if (useAdblockDns) {
+                return true;
+            }
             try {
                 String clean = address.trim();
                 // Skip private/filtered 94.140 or 10.x resolvers if primary 1.1.1.1 & 8.8.8.8 are already configured
@@ -410,6 +415,10 @@ public class MyOpenVpnService extends VpnService {
                 if (hasIpv6 && rerouteIpv6) {
                     try {
                         builder.addRoute("::", 0);
+                        if (useAdblockDns) {
+                            builder.addDnsServer("2a10:50c0::ad1:ff");
+                            builder.addDnsServer("2a10:50c0::ad2:ff");
+                        }
                     } catch (Exception ignored) {}
                 }
 

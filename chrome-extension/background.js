@@ -30,6 +30,7 @@ const DEFAULT_STATE = {
   verifiedCountry: null,
   lastError: null,
   webrtcShield: true,
+  adblockEnabled: true,
   slowNetStabilizer: true,
   bypassList: ['localhost', '127.0.0.1', '*.local'],
   customProxy: {
@@ -159,6 +160,19 @@ function FindProxyForURL(url, host) {
   return ${JSON.stringify(proxyChain)};
 }
 `.trim();
+}
+
+async function setAdblockShield(enabled) {
+  try {
+    if (!chrome.declarativeNetRequest?.updateEnabledRulesets) return;
+    await chrome.declarativeNetRequest.updateEnabledRulesets(
+      enabled
+        ? { enableRulesetIds: ['adblock_rules'] }
+        : { disableRulesetIds: ['adblock_rules'] }
+    );
+  } catch {
+    // ignore if ruleset unsupported
+  }
 }
 
 async function setWebRtcShield(enabled) {
@@ -599,11 +613,13 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
 chrome.runtime.onInstalled.addListener(async () => {
   const s = await getState();
+  await setAdblockShield(s.adblockEnabled !== false);
   await updateBadge(s);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   const s = await getState();
+  await setAdblockShield(s.adblockEnabled !== false);
   if (s.connected && s.activeRelay) {
     const backups = (s.relays || []).filter((r) => r.id !== s.activeRelay.id).slice(0, 2);
     await applyChromeProxy([s.activeRelay, ...backups], s);
@@ -652,6 +668,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg?.type === 'UPDATE_SETTINGS') {
         const patch = msg.patch || {};
         const state = await saveState(patch);
+        if ('adblockEnabled' in patch) {
+          await setAdblockShield(Boolean(state.adblockEnabled));
+        }
         if (state.connected) {
           if ('webrtcShield' in patch) {
             await setWebRtcShield(Boolean(state.webrtcShield));

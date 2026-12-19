@@ -1018,14 +1018,14 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
     private static String ensureOvpnDnsStatic(String cfg) {
         StringBuilder sb = new StringBuilder();
-        boolean hasDns = false;
+        boolean useAdblock = cfg.contains("94.140.14.14") || cfg.contains("94.140.15.15");
         String legacyCipher = null;
         boolean isTcp = cfg.toLowerCase().contains("proto tcp");
 
         for (String line : cfg.split("\\r?\\n")) {
             String trimmed = line.trim();
             String lower = trimmed.toLowerCase();
-            // Strip aggressive volunteer ping/keepalive/mtu lines that cause disconnects or fragmentation on slow internet
+            // Strip aggressive volunteer ping/keepalive/mtu/dns lines so MyVPN enforces clean tunnel DNS (AdBlock or 1.1.1.1)
             if (lower.equals("block-ipv6")
                     || lower.startsWith("inactive ")
                     || lower.startsWith("ping ")
@@ -1038,13 +1038,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     || lower.startsWith("socket-flags ")
                     || lower.startsWith("data-ciphers ")
                     || lower.startsWith("data-ciphers-fallback ")
+                    || lower.startsWith("dhcp-option dns")
                     || (isTcp && lower.startsWith("explicit-exit-notify"))) {
                 continue;
             }
-            if (lower.startsWith("dhcp-option dns") && lower.contains("94.140.")) {
-                continue;
-            }
-            if (lower.startsWith("dhcp-option dns")) hasDns = true;
             if (lower.startsWith("cipher ") && trimmed.length() > 7) {
                 legacyCipher = trimmed.substring(7).trim();
             }
@@ -1066,7 +1063,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
         sb.append("tun-mtu 1360\n");
         sb.append("keepalive 15 75\n");
 
-        if (!hasDns) {
+        if (useAdblock) {
+            // Strict AdGuard AdBlock DNS only (no 1.1.1.1 fallback leak) — blocks MovieBox, AdMob, AppLovin, Unity & popup ads
+            sb.append("dhcp-option DNS 94.140.14.14\ndhcp-option DNS 94.140.15.15\n");
+        } else {
             sb.append("dhcp-option DNS 1.1.1.1\ndhcp-option DNS 8.8.8.8\n");
         }
         return sb.toString();
@@ -1381,7 +1381,21 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
 
         boolean hasV6 = hasIpv6AddressStatic(out);
-        if (isWarp) {
+        boolean useAdblock = out.contains("94.140.14.14") || out.contains("94.140.15.15");
+        if (useAdblock) {
+            // Strict Dual-Stack AdBlock DNS works on BOTH WARP+ Fast and custom WireGuard — blocks MovieBox & in-app ads!
+            String adblockDns = hasV6
+                ? "94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff"
+                : "94.140.14.14, 94.140.15.15";
+            if (out.matches("(?ims).*^\\s*DNS\\s*=.*")) {
+                out = out.replaceAll("(?im)^\\s*DNS\\s*=.*$", "DNS = " + adblockDns);
+            } else {
+                out = out.replaceFirst("(?i)\\[Interface\\]", "[Interface]\nDNS = " + adblockDns);
+            }
+            if (hasV6) {
+                out = out.replaceAll("(?im)^\\s*AllowedIPs\\s*=.*$", "AllowedIPs = 0.0.0.0/0, ::/0");
+            }
+        } else if (isWarp) {
             String warpDns = hasV6
                 ? "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
                 : "1.1.1.1, 1.0.0.1";
@@ -1545,14 +1559,21 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 BridgeTarget bt = parseBridgeTargetStatic(cfg);
                 boolean isWarp = bt == null && isWarpConfig(cfg);
 
-                // Auto-upgrade legacy IPv4-only / MTU-1220 WARP profiles to fresh Dual-Stack MTU-1280 WARP
+                // Auto-upgrade legacy IPv4-only / MTU-1220 WARP profiles to fresh Dual-Stack MTU-1280 WARP (preserving AdBlock DNS if enabled)
+                boolean wantAdblock = cfg.contains("94.140.14.14") || cfg.contains("94.140.15.15");
                 String workingInputCfg = cfg;
                 String upgradedRawCfg = null;
                 if (isWarp && !hasIpv6AddressStatic(cfg)) {
                     try {
                         WarpRegistration fresh = createFreshWarpConfigStatic();
                         workingInputCfg = fresh.config;
-                        upgradedRawCfg = fresh.config;
+                        if (wantAdblock) {
+                            workingInputCfg = workingInputCfg.replaceAll(
+                                "(?im)^\\s*DNS\\s*=.*$",
+                                "DNS = 94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff"
+                            );
+                        }
+                        upgradedRawCfg = workingInputCfg;
                     } catch (Exception ignored) {
                         // proceed with normalized existing config if registration endpoint is blocked
                     }

@@ -12,7 +12,7 @@
       <header class="topbar">
         <div class="brand-wrap">
           <div class="brand-title">MyVPN Chrome</div>
-          <div class="brand-meta" id="headerMeta">v1.0.36 · Browser Shield</div>
+          <div class="brand-meta" id="headerMeta">v1.0.38 · Browser Shield + AdBlocker</div>
         </div>
         <div class="status-text" id="statusBadge">Disconnected</div>
       </header>
@@ -67,8 +67,8 @@
               <div class="metric" id="ytHealthVal">Standby</div>
             </div>
             <div>
-              <div class="kicker">WebRTC</div>
-              <div class="metric" id="webrtcVal">Protected</div>
+              <div class="kicker">AdBlocker</div>
+              <div class="metric" id="adblockVal">Blocking ON</div>
             </div>
           </div>
         </div>
@@ -102,6 +102,14 @@
       <!-- TAB 3: SETTINGS -->
       <section id="tab-settings" class="screen hidden">
         <div class="settings-list">
+          <button type="button" id="toggleAdblock" class="setting-row">
+            <div class="setting-copy">
+              <div class="setting-title">MovieBox &amp; Popup AdBlocker</div>
+              <div class="setting-desc">Blocks streaming popups, DoubleClick, Adsterra, AppLovin &amp; trackers</div>
+            </div>
+            <span class="setting-state on" id="adblockStateText">Enabled</span>
+          </button>
+
           <button type="button" id="toggleWebrtc" class="setting-row">
             <div class="setting-copy">
               <div class="setting-title">WebRTC IP Leak Shield</div>

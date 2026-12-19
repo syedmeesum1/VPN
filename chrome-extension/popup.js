@@ -143,7 +143,7 @@ function renderAll() {
 
   const headerMeta = document.getElementById('headerMeta');
   if (headerMeta) {
-    headerMeta.textContent = `v1.0.36 · ${Math.max(countries, 8)} Countries · Slow-Net Ready`;
+    headerMeta.textContent = `v1.0.38 · ${Math.max(countries, 8)} Countries · AdBlocker Ready`;
   }
 
   const statusBadge = document.getElementById('statusBadge');
@@ -229,7 +229,7 @@ function renderAll() {
 
   const exitIpVal = document.getElementById('exitIpVal');
   const ytHealthVal = document.getElementById('ytHealthVal');
-  const webrtcVal = document.getElementById('webrtcVal');
+  const adblockVal = document.getElementById('adblockVal');
   if (exitIpVal) {
     exitIpVal.textContent = appState.connected
       ? appState.verifiedIp
@@ -242,11 +242,17 @@ function renderAll() {
       ? `Unblocked · ${chosen?.pingMs || 320}ms`
       : 'Standby';
   }
-  if (webrtcVal) {
-    webrtcVal.textContent = appState.webrtcShield ? 'Shield ON' : 'Default';
+  if (adblockVal) {
+    adblockVal.textContent = appState.adblockEnabled !== false ? 'Blocking ON' : 'Paused';
   }
 
   // Settings states
+  const adblockText = document.getElementById('adblockStateText');
+  if (adblockText) {
+    const on = appState.adblockEnabled !== false;
+    adblockText.textContent = on ? 'Enabled' : 'Off';
+    adblockText.classList.toggle('on', on);
+  }
   const webrtcText = document.getElementById('webrtcStateText');
   if (webrtcText) {
     webrtcText.textContent = appState.webrtcShield ? 'Enabled' : 'Off';
@@ -285,6 +291,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     connected: false,
     connecting: false,
     mode: 'smart',
+    adblockEnabled: true,
     webrtcShield: true,
     slowNetStabilizer: true,
     relays: globalThis.MYVPN_BOOTSTRAP_RELAYS || []
@@ -386,6 +393,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Settings controls
+  document.getElementById('toggleAdblock')?.addEventListener('click', async () => {
+    const currentlyOn = appState.adblockEnabled !== false;
+    const resp = await sendMsg({
+      type: 'UPDATE_SETTINGS',
+      patch: { adblockEnabled: !currentlyOn }
+    });
+    if (resp?.state) {
+      appState = resp.state;
+      renderAll();
+    }
+  });
+
   document.getElementById('toggleWebrtc')?.addEventListener('click', async () => {
     const resp = await sendMsg({
       type: 'UPDATE_SETTINGS',

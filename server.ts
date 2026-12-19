@@ -61,8 +61,7 @@ function getDnsPair(dnsMode?: string): [string, string] {
 }
 
 function injectOpenVpnCleanDns(rawConfig: string, dnsMode?: string): string {
-  // Volunteer VPNGate servers pass YouTube & Telegram fastest with universal 1.1.1.1 & 8.8.8.8
-  const [d1, d2] = dnsMode === 'google' ? ['8.8.8.8', '1.1.1.1'] : ['1.1.1.1', '8.8.8.8'];
+  const [d1, d2] = getDnsPair(dnsMode);
   const isTcp = /^\s*proto\s+tcp/im.test(rawConfig);
   const filtered = rawConfig
     .split(/\r?\n/)
@@ -387,7 +386,7 @@ async function startServer() {
 
   app.get('/api/servers/vpngate', async (req, res) => {
     try {
-      const dnsMode = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
+      const dnsMode = typeof req.query.dns === 'string' ? req.query.dns : 'adblock';
       const rawServers = await fetchLiveVpnGateServers();
       const servers = rawServers.map((s) => ({
         ...s,
@@ -458,9 +457,14 @@ async function startServer() {
       const finalEndpoint =
         presetId === 'pk-854' && assignedPeerIp ? `${assignedPeerIp}:4500` : chosenPreset.endpoint;
 
-      const dnsString = v6
-        ? '1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001'
-        : '1.1.1.1, 1.0.0.1';
+      const dnsString =
+        dnsMode === 'adblock'
+          ? v6
+            ? '94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff'
+            : '94.140.14.14, 94.140.15.15'
+          : v6
+            ? `${d1}, ${d2}, 2606:4700:4700::1111, 2606:4700:4700::1001`
+            : `${d1}, ${d2}`;
       const addressString = v6 ? `${v4}/32, ${v6}/128` : `${v4}/32`;
       const allowedString = v6 ? '0.0.0.0/0, ::/0' : '0.0.0.0/0';
 
@@ -496,7 +500,7 @@ async function startServer() {
           region: 'Dual-Stack • MTU 1280 • QUIC Ready',
           countryCode: 'CF',
           endpoint: finalEndpoint,
-          dns: '1.1.1.1, 1.0.0.1',
+          dns: `${d1}, ${d2}`,
           ipv4: v4,
           ipv6: v6 || '::',
           config: wgConfig,
@@ -686,7 +690,7 @@ async function startServer() {
       const relays = await getVerifiedExtensionRelays();
       res.json({
         count: relays.length,
-        version: '1.0.36',
+        version: '1.0.38',
         updatedAt: new Date().toISOString(),
         relays,
       });
@@ -719,11 +723,11 @@ async function startServer() {
   });
 
   app.get('/api/ios/dns-shield.mobileconfig', (req, res) => {
-    const mode = req.query.mode === 'adblock' ? 'adblock' : 'cloudflare';
+    const mode = req.query.mode === 'cloudflare' ? 'cloudflare' : 'adblock';
     const xml = buildAppleDnsMobileConfig(mode);
     const filename =
       mode === 'adblock'
-        ? 'MyVPN-iOS-AdBlock-DNS.mobileconfig'
+        ? 'MyVPN-iOS-AdBlocker.mobileconfig'
         : 'MyVPN-iOS-1.1.1.1-Shield.mobileconfig';
     res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -733,7 +737,7 @@ async function startServer() {
   app.get('/api/ios/warp.conf', async (req, res) => {
     try {
       const preset = typeof req.query.preset === 'string' ? req.query.preset : 'pk-4500';
-      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
+      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'adblock';
       const conf = await generateIosWarpConf(preset, dns);
       res.setHeader('Content-Type', 'application/x-wireguard-profile; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="MyVPN-iOS-WARP.conf"');
@@ -747,7 +751,7 @@ async function startServer() {
   app.get('/api/ios/openvpn/:serverFile', async (req, res) => {
     try {
       const rawParam = String(req.params.serverFile || '').replace(/\.ovpn$/i, '');
-      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
+      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'adblock';
 
       let hit: { id: string; countryCode: string; country: string; config: string } | null = null;
       if (vpnGateCache && vpnGateCache.servers.length > 0) {

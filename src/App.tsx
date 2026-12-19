@@ -54,7 +54,7 @@ export function App() {
   const [showIosHomeGuide, setShowIosHomeGuide] = useState(false);
 
   const [connMode, setConnMode] = useState<ConnectionMode>('smart');
-  const [dnsMode, setDnsMode] = useState<DnsChoice>('cloudflare');
+  const [dnsMode, setDnsMode] = useState<DnsChoice>('adblock');
   const [slowNetStabilizer, setSlowNetStabilizer] = useState(true);
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(true);
@@ -445,7 +445,7 @@ export function App() {
                   MyVPN Personal Tunnel
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.37'} · {Math.max(countryCount, 9)} Countries · iOS, Android &amp; Chrome
+                  {release?.tagName || 'v1.0.38'} · {Math.max(countryCount, 9)} Countries · MovieBox AdBlocker ON
                 </p>
               </div>
               <span
@@ -589,9 +589,9 @@ export function App() {
                       </div>
                     </div>
                     <div className="min-w-0">
-                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">DNS &amp; WebRTC</div>
+                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">AdBlocker DNS</div>
                       <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
-                        {simConnected ? 'DoH Protected' : '1.1.1.1 Shield'}
+                        {dnsMode === 'adblock' ? 'MovieBox Shield' : '1.1.1.1 Fast'}
                       </div>
                     </div>
                   </div>
@@ -704,12 +704,12 @@ export function App() {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-slate-100">
-                      Tunnel DNS: {dnsMode === 'cloudflare' ? 'Cloudflare 1.1.1.1 Fast' : 'Unfiltered + AdBlock'}
+                      MovieBox &amp; App AdBlocker: {dnsMode === 'adblock' ? 'Enabled (AdGuard DNS)' : 'Cloudflare 1.1.1.1 Fast'}
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      {dnsMode === 'cloudflare'
-                        ? 'Encrypted 1.1.1.1 DoH DNS for iPhone, Android & Chrome'
-                        : 'Blocks popup ads while keeping all apps and websites unblocked'}
+                      {dnsMode === 'adblock'
+                        ? 'Blocks MovieBox, AdMob, AppLovin, Unity & popup ads across Android, iOS & Chrome'
+                        : 'Fastest global 1.1.1.1 DoH DNS (tap Switch to block MovieBox & app ads)'}
                     </div>
                   </div>
                   <span className="text-xs font-semibold text-[#00D2B4] whitespace-nowrap shrink-0">
@@ -1007,23 +1007,23 @@ export function App() {
                     {(
                       [
                         {
+                          key: 'ios-adblock',
+                          label: 'iOS MovieBox & App AdBlocker (.mobileconfig)',
+                          href: '/ios/MyVPN-iOS-AdBlocker.mobileconfig',
+                        },
+                        {
                           key: 'ios-warp',
-                          label: 'iOS WARP+ All-Apps (.conf)',
-                          href: '/ios/MyVPN-iOS-WARP.conf',
+                          label: 'iOS WARP+ + AdBlocker (.conf)',
+                          href: '/api/ios/warp.conf?preset=pk-4500&dns=adblock',
                         },
                         {
-                          key: 'ios-us',
-                          label: 'iOS United States TCP-443 (.ovpn)',
-                          href: '/ios/MyVPN-iOS-US.ovpn',
-                        },
-                        {
-                          key: 'ios-eu',
-                          label: 'iOS Europe TCP-443 (.ovpn)',
-                          href: '/ios/MyVPN-iOS-Europe.ovpn',
+                          key: 'ios-ovpn',
+                          label: 'iOS Global TCP-443 + AdBlocker (.ovpn)',
+                          href: iosOvpnHref,
                         },
                         {
                           key: 'ios-dns',
-                          label: 'iOS 1.1.1.1 DNS Shield (.mobileconfig)',
+                          label: 'iOS 1.1.1.1 Encrypted DNS Shield (.mobileconfig)',
                           href: '/ios/MyVPN-iOS-Shield.mobileconfig',
                         },
                       ] as const

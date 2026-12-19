@@ -114,9 +114,9 @@ export function buildAppleDnsMobileConfig(mode: 'cloudflare' | 'adblock' = 'clou
  * This tuner produces 100% OpenVPN Connect iOS v3-compliant profiles with
  * Slow-Net MTU 1360 anti-fragmentation and bufferbloat-tolerant keepalive.
  */
-export function tuneOpenVpnForIosConnect(rawConfig: string, dnsMode = 'cloudflare'): string {
+export function tuneOpenVpnForIosConnect(rawConfig: string, dnsMode = 'adblock'): string {
   const [d1, d2] =
-    dnsMode === 'adblock' ? ['94.140.14.14', '1.1.1.1'] : ['1.1.1.1', '8.8.8.8'];
+    dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '8.8.8.8'];
   const isTcp = /^\s*proto\s+tcp/im.test(rawConfig);
 
   const cleaned = rawConfig
@@ -200,7 +200,9 @@ export async function generateIosWarpConf(presetId = 'pk-4500', dnsMode = 'cloud
 
     const dnsLine =
       dnsMode === 'adblock'
-        ? '94.140.14.14, 94.140.15.15'
+        ? v6
+          ? '94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff'
+          : '94.140.14.14, 94.140.15.15'
         : v6
           ? '1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001'
           : '1.1.1.1, 1.0.0.1';
@@ -224,8 +226,15 @@ export async function generateIosWarpConf(presetId = 'pk-4500', dnsMode = 'cloud
   } catch {
     const staticFallbackPath = path.join(process.cwd(), 'public', 'ios', 'MyVPN-iOS-WARP.conf');
     if (fs.existsSync(staticFallbackPath)) {
-      const raw = fs.readFileSync(staticFallbackPath, 'utf8');
-      return raw.replace(/^\s*Endpoint\s*=.*$/im, `Endpoint = ${chosen.endpoint}`);
+      let raw = fs.readFileSync(staticFallbackPath, 'utf8');
+      raw = raw.replace(/^\s*Endpoint\s*=.*$/im, `Endpoint = ${chosen.endpoint}`);
+      if (dnsMode === 'adblock') {
+        raw = raw.replace(
+          /^\s*DNS\s*=.*$/im,
+          'DNS = 94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff'
+        );
+      }
+      return raw;
     }
     throw new Error('Unable to provision iOS WARP profile');
   }

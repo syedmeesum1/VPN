@@ -42,6 +42,7 @@ const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
 const SLOW_NET_MODE_KEY = 'myvpn_slow_net_stabilizer_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
 const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v37';
+const ADBLOCK_DEFAULT_MIGRATION_KEY = 'myvpn_adblock_moviebox_v38';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
 
 const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO']);
@@ -135,20 +136,25 @@ function hasHealthyMultiCountryMix(list) {
 }
 
 function applyDnsToConfig(config, dnsMode) {
-  // Never overwrite Cloudflare WARP's native dual-stack 1.1.1.1 DNS
-  if (isWarpProfileConfig(config)) {
-    return config;
-  }
-  const pair = dnsMode === 'adblock' ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '8.8.8.8'];
+  const isAdblock = dnsMode === 'adblock';
   if (isOpenVpn(config)) {
-    const ovpnPair = dnsMode === 'adblock' ? ['94.140.14.14', '1.1.1.1'] : ['1.1.1.1', '8.8.8.8'];
+    const ovpnPair = isAdblock ? ['94.140.14.14', '94.140.15.15'] : ['1.1.1.1', '8.8.8.8'];
     const cleaned = (config || '')
       .split('\n')
       .filter((l) => !/^\s*dhcp-option\s+dns\b/i.test(l))
       .join('\n');
     return `${cleaned}\ndhcp-option DNS ${ovpnPair[0]}\ndhcp-option DNS ${ovpnPair[1]}\n`;
   }
-  const dnsStr = `${pair[0]}, ${pair[1]}`;
+  const hasV6 = /^\s*Address\s*=.*:/im.test(config || '');
+  const dnsStr = isAdblock
+    ? hasV6
+      ? '94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff'
+      : '94.140.14.14, 94.140.15.15'
+    : isWarpProfileConfig(config)
+      ? hasV6
+        ? '1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001'
+        : '1.1.1.1, 1.0.0.1'
+      : '1.1.1.1, 8.8.8.8';
   if (/^\s*DNS\s*=/im.test(config || '')) {
     return config.replace(/^\s*DNS\s*=.*$/im, `DNS = ${dnsStr}`);
   }
@@ -312,8 +318,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [slowNetMode, setSlowNetMode] = useState(true);
-  const [dnsMode, setDnsMode] = useState('cloudflare');
-  const [substatus, setSubstatus] = useState('Ready • YouTube, WhatsApp, Telegram, Social & 18+ Sites');
+  const [dnsMode, setDnsMode] = useState('adblock');
+  const dnsModeRef = useRef('adblock');
+  const [substatus, setSubstatus] = useState('Ready • MovieBox AdBlocker ON • YouTube, Telegram & All Sites');
 
   const [elapsedMs, setElapsedMs] = useState(0);
   const [rxSpeed, setRxSpeed] = useState(0);
@@ -395,8 +402,17 @@ export default function App() {
         if (ar !== null) setAutoReconnect(ar !== 'false');
         const sn = await AsyncStorage.getItem(SLOW_NET_MODE_KEY);
         if (sn !== null) setSlowNetMode(sn !== 'false');
+        const migratedAdblock = await AsyncStorage.getItem(ADBLOCK_DEFAULT_MIGRATION_KEY);
         const dm = await AsyncStorage.getItem(DNS_MODE_KEY);
-        if (dm === 'cloudflare' || dm === 'adblock') setDnsMode(dm);
+        if (!migratedAdblock) {
+          setDnsMode('adblock');
+          dnsModeRef.current = 'adblock';
+          await AsyncStorage.setItem(DNS_MODE_KEY, 'adblock');
+          await AsyncStorage.setItem(ADBLOCK_DEFAULT_MIGRATION_KEY, '1');
+        } else if (dm === 'cloudflare' || dm === 'adblock') {
+          setDnsMode(dm);
+          dnsModeRef.current = dm;
+        }
         const cm = await AsyncStorage.getItem(CONN_MODE_KEY);
         if (cm === 'smart' || cm === 'stealth' || cm === 'warp') setConnMode(cm);
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
@@ -635,6 +651,23 @@ export default function App() {
   async function changeConnectionMode(nextMode) {
     setConnMode(nextMode);
     await AsyncStorage.setItem(CONN_MODE_KEY, nextMode);
+  }
+
+  async function toggleAdBlocker(forceEnabled = null) {
+    const next =
+      typeof forceEnabled === 'boolean'
+        ? forceEnabled
+          ? 'adblock'
+          : 'cloudflare'
+        : dnsModeRef.current === 'adblock'
+          ? 'cloudflare'
+          : 'adblock';
+    setDnsMode(next);
+    dnsModeRef.current = next;
+    await AsyncStorage.setItem(DNS_MODE_KEY, next);
+    if (connected && activeProfile && !busyRef.current) {
+      await connectWithEngine(activeProfile, connMode, next);
+    }
   }
 
   async function runLiveDiagnostics() {
@@ -1206,12 +1239,13 @@ export default function App() {
     return { candidates: ordered, updatedList: current };
   }
 
-  async function connectWithEngine(targetOverride = null, modeOverride = null) {
+  async function connectWithEngine(targetOverride = null, modeOverride = null, dnsOverride = null) {
     if (!VpnModule) {
       Alert.alert('Error', 'Native VPN module is not available in Expo Go. Install the APK.');
       return;
     }
     const effectiveMode = modeOverride || connMode;
+    const effectiveDns = dnsOverride || dnsModeRef.current || dnsMode;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -1246,7 +1280,7 @@ export default function App() {
             : `Trying faster server #${i + 1} (${cand.name})...`
         );
         try {
-          connectRes = await VpnModule.connect(applyDnsToConfig(cand.config, dnsMode), excludedApps);
+          connectRes = await VpnModule.connect(applyDnsToConfig(cand.config, effectiveDns), excludedApps);
           connectedProfile = cand;
           break;
         } catch (e) {
@@ -1268,7 +1302,7 @@ export default function App() {
           for (let j = 0; j < Math.min(5, freshVg.length); j++) {
             setSubstatus(`Verifying YouTube on server #${j + 1} (${freshVg[j].name})...`);
             try {
-              connectRes = await VpnModule.connect(applyDnsToConfig(freshVg[j].config, dnsMode), excludedApps);
+              connectRes = await VpnModule.connect(applyDnsToConfig(freshVg[j].config, effectiveDns), excludedApps);
               connectedProfile = freshVg[j];
               break;
             } catch (e2) {
@@ -1824,6 +1858,38 @@ export default function App() {
               )}
             </View>
 
+            {/* 1-Tap MovieBox & In-App AdBlocker Control */}
+            <View
+              style={[
+                styles.card,
+                styles.rowBetween,
+                {
+                  marginBottom: 10,
+                  paddingVertical: 11,
+                  paddingHorizontal: isCompact ? 12 : 14,
+                  borderColor: dnsMode === 'adblock' ? 'rgba(0,210,180,0.45)' : COLORS.border,
+                },
+              ]}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName} numberOfLines={1}>
+                  🛡️ MovieBox &amp; App AdBlocker
+                </Text>
+                <Text style={styles.serverMeta} numberOfLines={2}>
+                  {dnsMode === 'adblock'
+                    ? 'Active • Blocks MovieBox, AdMob, AppLovin, Unity & popup ads'
+                    : 'Off • Using Cloudflare 1.1.1.1 DNS (tap to block MovieBox ads)'}
+                </Text>
+              </View>
+              <Switch
+                disabled={busy}
+                value={dnsMode === 'adblock'}
+                onValueChange={(v) => toggleAdBlocker(v)}
+                trackColor={{ false: '#273248', true: COLORS.accent }}
+                thumbColor="#fff"
+              />
+            </View>
+
             {/* Live App Unblock & Latency Verification Strip */}
             <View style={[styles.card, { marginBottom: 10, paddingVertical: 11, paddingHorizontal: isCompact ? 11 : 14 }]}>
               <View style={[styles.rowBetween, { marginBottom: 9, gap: 8 }]}>
@@ -2164,27 +2230,25 @@ export default function App() {
 
             <Text style={[styles.sectionEyebrow, { marginBottom: 8 }]}>TUNNEL &amp; UNBLOCK ENGINE</Text>
 
-            <TouchableOpacity
-              style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
-              onPress={async () => {
-                const next = dnsMode === 'adblock' ? 'cloudflare' : 'adblock';
-                setDnsMode(next);
-                await AsyncStorage.setItem(DNS_MODE_KEY, next);
-              }}
-              activeOpacity={0.8}
-            >
+            <View style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}>
               <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
                 <Text style={styles.serverName}>
-                  DNS: {dnsMode === 'adblock' ? 'Unfiltered + AdBlock' : 'Cloudflare 1.1.1.1 Fast'}
+                  MovieBox &amp; App AdBlocker ({dnsMode === 'adblock' ? 'ON' : 'OFF'})
                 </Text>
                 <Text style={styles.serverMeta}>
                   {dnsMode === 'adblock'
-                    ? 'Blocks popup ads on 18+ sites while keeping Telegram & all sites open'
-                    : 'Fastest global 1.1.1.1 encrypted DNS for YouTube 4K & low ping'}
+                    ? 'Strict AdGuard DNS (94.140.14.14) — blocks MovieBox, AdMob, AppLovin, Unity & popup ads on TCP-443 & WARP+'
+                    : 'Cloudflare 1.1.1.1 Fast DNS — tap switch to enable MovieBox & website ad blocking'}
                 </Text>
               </View>
-              <Text style={styles.switchText}>Switch ›</Text>
-            </TouchableOpacity>
+              <Switch
+                disabled={busy}
+                value={dnsMode === 'adblock'}
+                onValueChange={(v) => toggleAdBlocker(v)}
+                trackColor={{ false: '#273248', true: COLORS.accent }}
+                thumbColor="#fff"
+              />
+            </View>
 
             <TouchableOpacity
               style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}
