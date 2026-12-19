@@ -5,6 +5,27 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
   plugins: [
+    {
+      name: 'disable-hmr-ws-client',
+      apply: 'serve',
+      transform(code, id) {
+        if (id.includes('vite/dist/client/client.mjs')) {
+          return {
+            code: code
+              .replace(
+                /transport\.connect\(createHMRHandler\(handleMessage\)\);/g,
+                '/* HMR WebSocket disabled in iframe environment */'
+              )
+              .replace(
+                /setupForwardConsoleHandler\(transport,\s*forwardConsole\);/g,
+                ''
+              ),
+            map: null,
+          };
+        }
+        return null;
+      },
+    },
     react(),
     tailwindcss(),
     VitePWA({
@@ -77,8 +98,7 @@ export default defineConfig({
         ],
       },
       devOptions: {
-        enabled: true,
-        type: 'module',
+        enabled: false,
       },
     }),
   ],
@@ -87,6 +107,7 @@ export default defineConfig({
     host: '0.0.0.0',
     allowedHosts: true,
     hmr: false,
+    ws: false,
   },
   build: {
     outDir: 'dist',
