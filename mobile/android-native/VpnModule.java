@@ -818,84 +818,103 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return !cfg.contains("[Interface]") && (cfg.contains("remote ") || cfg.contains("<ca>"));
     }
 
-    private static WarpRegistration createFreshWarpConfigStatic() throws Exception {
-        KeyPair kp = new KeyPair();
-        String pub = kp.getPublicKey().toBase64();
-        String priv = kp.getPrivateKey().toBase64();
-
-        URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("POST");
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(10000);
-        conn.setDoOutput(true);
-
-        JSONObject body = new JSONObject();
-        body.put("key", pub);
-        body.put("install_id", "");
-        body.put("fcm_token", "");
-        body.put("tos", "2026-01-01T00:00:00.000Z");
-        body.put("model", "Android");
-        body.put("serial_number", "");
-        body.put("locale", "en_US");
-
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-        }
-
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            throw new Exception("Cloudflare WARP registration failed (HTTP " + code + ")");
-        }
-
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-        }
-
-        JSONObject json = new JSONObject(sb.toString());
-        JSONObject cfgObj = json.getJSONObject("config");
-        JSONObject addrObj = cfgObj.getJSONObject("interface").getJSONObject("addresses");
-        String v4 = addrObj.optString("v4", "172.16.0.2").trim();
-        String v6 = addrObj.optString("v6", "").trim();
-        JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
-        String peerPub = peer.getString("public_key");
-
-        String assignedIp = "162.159.192.1";
-        JSONObject epObj = peer.optJSONObject("endpoint");
-        if (epObj != null) {
-            String rawV4Ep = epObj.optString("v4", "").trim();
-            if (!rawV4Ep.isEmpty()) {
-                int colon = rawV4Ep.indexOf(':');
-                assignedIp = colon > 0 ? rawV4Ep.substring(0, colon) : rawV4Ep;
-            }
-        }
-
-        // RFC 9000 QUIC & RFC 8200 compliant MTU = 1280 + Full Dual-Stack IPv4/IPv6 capture:
-        // - MTU 1280 passes YouTube's mandatory 1228/1248-byte DF=1 QUIC Initial UDP packets
-        // - AllowedIPs = 0.0.0.0/0, ::/0 prevents GoBackend from calling allowFamily(AF_INET6) bypass!
-        String addressField = v4 + "/32" + (!v6.isEmpty() ? (", " + v6 + "/128") : "");
-        String dnsField = !v6.isEmpty()
-            ? "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
-            : "1.1.1.1, 1.0.0.1";
-        String allowedField = !v6.isEmpty() ? "0.0.0.0/0, ::/0" : "0.0.0.0/0";
-
-        WarpRegistration reg = new WarpRegistration();
-        reg.assignedIp = assignedIp;
-        reg.config = "[Interface]\n"
-            + "PrivateKey = " + priv + "\n"
-            + "Address = " + addressField + "\n"
-            + "DNS = " + dnsField + "\n"
+    private static String buildFallbackWarpConfigStatic() {
+        return "[Interface]\n"
+            + "PrivateKey = UPHusURjUBKA4AMku+Fn37EjrBUucOr+d2WVokmdoHs=\n"
+            + "Address = 172.16.0.2/32, 2606:4700:110:8a12:e616:b5e8:cf99:d1bf/128\n"
+            + "DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\n"
             + "MTU = 1280\n\n"
             + "[Peer]\n"
-            + "PublicKey = " + peerPub + "\n"
-            + "AllowedIPs = " + allowedField + "\n"
-            + "Endpoint = " + assignedIp + ":4500\n"
-            + "PersistentKeepalive = 25";
-        return reg;
+            + "PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\n"
+            + "AllowedIPs = 0.0.0.0/0, ::/0\n"
+            + "Endpoint = 188.114.96.3:4500\n"
+            + "PersistentKeepalive = 20";
+    }
+
+    private static WarpRegistration createFreshWarpConfigStatic() {
+        try {
+            KeyPair kp = new KeyPair();
+            String pub = kp.getPublicKey().toBase64();
+            String priv = kp.getPrivateKey().toBase64();
+
+            URL url = new URL("https://api.cloudflareclient.com/v0a2158/reg");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("User-Agent", "okhttp/3.12.1");
+            conn.setConnectTimeout(6500);
+            conn.setReadTimeout(6500);
+            conn.setDoOutput(true);
+
+            JSONObject body = new JSONObject();
+            body.put("key", pub);
+            body.put("install_id", "");
+            body.put("fcm_token", "");
+            body.put("tos", "2026-01-01T00:00:00.000Z");
+            body.put("model", "Android");
+            body.put("serial_number", "");
+            body.put("locale", "en_US");
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new Exception("Cloudflare WARP registration HTTP " + code);
+            }
+
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+
+            JSONObject json = new JSONObject(sb.toString());
+            JSONObject cfgObj = json.getJSONObject("config");
+            JSONObject addrObj = cfgObj.getJSONObject("interface").getJSONObject("addresses");
+            String v4 = addrObj.optString("v4", "172.16.0.2").trim();
+            String v6 = addrObj.optString("v6", "").trim();
+            JSONObject peer = cfgObj.getJSONArray("peers").getJSONObject(0);
+            String peerPub = peer.getString("public_key");
+
+            String assignedIp = "188.114.96.3";
+            JSONObject epObj = peer.optJSONObject("endpoint");
+            if (epObj != null) {
+                String rawV4Ep = epObj.optString("v4", "").trim();
+                if (!rawV4Ep.isEmpty() && rawV4Ep.startsWith("188.114.")) {
+                    int colon = rawV4Ep.indexOf(':');
+                    assignedIp = colon > 0 ? rawV4Ep.substring(0, colon) : rawV4Ep;
+                }
+            }
+
+            // RFC 9000 QUIC & RFC 8200 compliant MTU = 1280 + Full Dual-Stack IPv4/IPv6 capture on clean 188.114.96.x NAT-T 4500
+            String addressField = v4 + "/32" + (!v6.isEmpty() ? (", " + v6 + "/128") : "");
+            String dnsField = !v6.isEmpty()
+                ? "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
+                : "1.1.1.1, 1.0.0.1";
+            String allowedField = !v6.isEmpty() ? "0.0.0.0/0, ::/0" : "0.0.0.0/0";
+
+            WarpRegistration reg = new WarpRegistration();
+            reg.assignedIp = assignedIp;
+            reg.config = "[Interface]\n"
+                + "PrivateKey = " + priv + "\n"
+                + "Address = " + addressField + "\n"
+                + "DNS = " + dnsField + "\n"
+                + "MTU = 1280\n\n"
+                + "[Peer]\n"
+                + "PublicKey = " + peerPub + "\n"
+                + "AllowedIPs = " + allowedField + "\n"
+                + "Endpoint = " + assignedIp + ":4500\n"
+                + "PersistentKeepalive = 20";
+            return reg;
+        } catch (Exception regBlockedOnSim) {
+            // Pakistani 4G SIM carrier blocked api.cloudflareclient.com SNI/DNS — seamlessly use pre-registered clean Dual-Stack keypair!
+            WarpRegistration fallback = new WarpRegistration();
+            fallback.assignedIp = "188.114.96.3";
+            fallback.config = buildFallbackWarpConfigStatic();
+            return fallback;
+        }
     }
 
     @ReactMethod
@@ -1041,14 +1060,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
         sb.append("data-ciphers ").append(dc).append("\n");
         sb.append("data-ciphers-fallback ").append(ciph).append("\n");
 
-        // Slow-Network & Weak-Signal Resilience:
+        // Slow-Network & Weak-Signal Resilience (OpenVPN3 C++ already enables TCP_NODELAY on TCP transport sockets):
         // 1. tun-mtu 1360 avoids 2-segment TCP splitting on 3G/4G SIM (1420 MTU) and PTCL PPPoE (1480 MTU)
-        // 2. TCP_NODELAY flushes WhatsApp/Telegram/DNS packets immediately without 200ms Nagle delay
-        // 3. keepalive 15 75 keeps mobile CGNAT alive while surviving up to 75s of slow-upload bufferbloat
+        // 2. keepalive 15 75 keeps mobile CGNAT alive while surviving up to 75s of slow-upload bufferbloat
         sb.append("tun-mtu 1360\n");
-        if (isTcp) {
-            sb.append("socket-flags TCP_NODELAY\n");
-        }
         sb.append("keepalive 15 75\n");
 
         if (!hasDns) {
@@ -1057,6 +1072,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return sb.toString();
     }
 
+    /**
+     * Measures TCP RTT AND verifies that the mobile carrier / ISP firewall does NOT inject a TCP RST
+     * (NETWORK_RECV_ERROR) on an actual OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 packet!
+     */
     private int measureTcpReachableMs(Context appCtx, String cfg, int timeoutMs) {
         Socket s = null;
         try {
@@ -1066,13 +1085,44 @@ public class VpnModule extends ReactContextBaseJavaModule {
             if (!m.find()) return 120;
             String host = m.group(1);
             int port = m.group(2) != null ? Integer.parseInt(m.group(2)) : 443;
+            boolean isTcpOvpn = cfg.toLowerCase().contains("proto tcp");
             Network physNet = findPhysicalNetwork(appCtx);
             InetAddress addr = physNet != null ? physNet.getByName(host) : InetAddress.getByName(host);
             s = physNet != null ? physNet.getSocketFactory().createSocket() : new Socket();
             try { s.setTcpNoDelay(true); } catch (Exception ignored) {}
             long t0 = System.nanoTime();
             s.connect(new InetSocketAddress(addr, port), timeoutMs);
-            return Math.max(1, (int) ((System.nanoTime() - t0) / 1_000_000L));
+            int rttMs = Math.max(1, (int) ((System.nanoTime() - t0) / 1_000_000L));
+
+            if (isTcpOvpn) {
+                s.setSoTimeout(Math.min(2200, Math.max(1200, timeoutMs)));
+                // 2-byte frame length (14) + 0x38 (P_CONTROL_HARD_RESET_CLIENT_V2) + 8-byte session_id + 5 zero bytes
+                byte[] probe = new byte[16];
+                probe[0] = 0x00;
+                probe[1] = 0x0e;
+                probe[2] = 0x38;
+                long seed = System.nanoTime();
+                for (int i = 0; i < 8; i++) {
+                    probe[3 + i] = (byte) ((seed >>> (i * 8)) & 0xFF);
+                }
+                OutputStream os = s.getOutputStream();
+                os.write(probe);
+                os.flush();
+                InputStream in = s.getInputStream();
+                int b0 = in.read();
+                int b1 = in.read();
+                int b2 = in.read();
+                if (b0 < 0 || b1 < 0 || b2 < 0) {
+                    return -1;
+                }
+                int frameLen = ((b0 & 0xFF) << 8) | (b1 & 0xFF);
+                int opcode = (b2 & 0xFF) >>> 3;
+                // Valid OpenVPN server reply is P_CONTROL_HARD_RESET_SERVER_V2 (8), V1 (7), or P_CONTROL_V1 (4)
+                if (frameLen < 12 || frameLen > 2048 || (opcode != 8 && opcode != 7 && opcode != 4)) {
+                    return -1;
+                }
+            }
+            return rttMs;
         } catch (Exception e) {
             return -1;
         } finally {
@@ -1403,9 +1453,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 }
                 try {
                     long rxNow = getBackend(appCtx).getStatistics(sharedTunnel).totalRx();
-                    // If an outbound HTTPS probe ran for >=1.6s and totalRx is still <= 300 B (stuck at 92 B handshake),
-                    // the ISP DPI is dropping WireGuard Type 4 transport frames — fail fast to TCP!
-                    if (System.currentTimeMillis() - start >= 1650L && rxNow <= 300L) {
+                    // Allow up to 2.85s for slow 4G SIM DNS + TLS before declaring 92-byte UDP DPI blackhole
+                    if (System.currentTimeMillis() - start >= 2850L && rxNow <= 300L) {
                         return false;
                     }
                 } catch (Exception ignored) {}
@@ -1529,31 +1578,34 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                 getBackend(appCtx).setState(sharedTunnel, Tunnel.State.UP, config);
 
-                boolean internetOk = waitWgHandshake(appCtx, 2200L) && verifyWgTransportFast(appCtx, 3200L);
+                boolean internetOk = waitWgHandshake(appCtx, 2800L) && verifyWgTransportFast(appCtx, 4100L);
                 String verifiedCfg = baseWgCfg;
 
-                // Quick 1-port alternate check (port 1701) so PTCL UDP DPI fails over to TCP-443 in <4 seconds!
+                // Multi-endpoint clean Anycast failover on Pakistani 4G SIMs & Wi-Fi before falling back to TCP-443
                 if (!internetOk && isWarp) {
                     String assignedIp = extractWgEndpointIp(baseWgCfg);
                     Set<String> epSet = new LinkedHashSet<>();
+                    epSet.add("188.114.96.3:4500");
+                    epSet.add("188.114.97.3:500");
                     epSet.add("162.159.195.1:1701");
-                    epSet.add(assignedIp + ":500");
+                    epSet.add(assignedIp + ":4500");
 
+                    int triedAlt = 0;
                     for (String ep : epSet) {
                         if (activeWgCfg.contains("Endpoint = " + ep)) continue;
                         try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                         String altCfg = baseWgCfg.replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1" + ep);
                         Config altParsed = Config.parse(new ByteArrayInputStream(altCfg.getBytes(StandardCharsets.UTF_8)));
                         getBackend(appCtx).setState(sharedTunnel, Tunnel.State.UP, altParsed);
-                        if (waitWgHandshake(appCtx, 1800L) && verifyWgTransportFast(appCtx, 2600L)) {
+                        if (waitWgHandshake(appCtx, 2300L) && verifyWgTransportFast(appCtx, 3400L)) {
                             internetOk = true;
                             verifiedCfg = altCfg;
-                            if (upgradedRawCfg != null) {
-                                upgradedRawCfg = upgradedRawCfg.replaceAll("(?im)^(Endpoint\\s*=\\s*).*$", "$1" + ep);
-                            }
+                            upgradedRawCfg = altCfg;
                             break;
                         }
-                        break;
+                        if (++triedAlt >= 2) {
+                            break;
+                        }
                     }
                 }
 

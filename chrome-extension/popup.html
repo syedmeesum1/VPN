@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MyVPN Chrome Extension</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <!-- Header -->
+      <header class="topbar">
+        <div class="brand-wrap">
+          <div class="brand-title">MyVPN Chrome</div>
+          <div class="brand-meta" id="headerMeta">v1.0.36 · Browser Shield</div>
+        </div>
+        <div class="status-text" id="statusBadge">Disconnected</div>
+      </header>
+
+      <!-- TAB 1: CONNECT -->
+      <main id="tab-connect" class="screen active">
+        <div class="mode-bar" role="tablist" aria-label="Routing Mode">
+          <button type="button" class="mode-btn active" data-mode="smart">Smart Auto</button>
+          <button type="button" class="mode-btn" data-mode="stealth">SOCKS5 Stealth</button>
+          <button type="button" class="mode-btn" data-mode="custom">Personal Proxy</button>
+        </div>
+        <p class="mode-caption" id="modeCaption">
+          Auto-verifies YouTube &amp; fails over across US, Europe &amp; Asia relays
+        </p>
+
+        <div class="power-zone">
+          <button type="button" id="powerBtn" class="power-btn" aria-label="Toggle VPN connection">
+            <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2v10"></path>
+              <path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path>
+            </svg>
+            <span class="power-label" id="powerLabel">QUICK CONNECT</span>
+          </button>
+
+          <div class="timer" id="sessionTimer">00:00:00</div>
+          <div class="substatus" id="subStatus">
+            Ready · Protects all Chrome tabs, YouTube, Telegram Web &amp; sites
+          </div>
+          <div class="error-line hidden" id="errorBanner"></div>
+        </div>
+
+        <div class="info-card">
+          <div class="loc-row">
+            <div class="loc-details">
+              <div class="kicker">Active Browser Location</div>
+              <div class="loc-title" id="activeLocName">⚡ Smart Global Relay</div>
+              <div class="loc-meta" id="activeLocMeta">Remote DNS · WebRTC Shield Active</div>
+            </div>
+            <div class="loc-actions">
+              <button type="button" id="hopBtn" class="sec-btn">Hop</button>
+              <button type="button" id="openLocsBtn" class="pri-ghost-btn">Locations</button>
+            </div>
+          </div>
+
+          <div class="health-grid">
+            <div>
+              <div class="kicker">Exit IP</div>
+              <div class="metric" id="exitIpVal">Browser Direct</div>
+            </div>
+            <div>
+              <div class="kicker">YouTube &amp; Web</div>
+              <div class="metric" id="ytHealthVal">Standby</div>
+            </div>
+            <div>
+              <div class="kicker">WebRTC</div>
+              <div class="metric" id="webrtcVal">Protected</div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 2: LOCATIONS -->
+      <section id="tab-locations" class="screen hidden">
+        <div class="search-row">
+          <input
+            type="text"
+            id="searchInput"
+            class="search-input"
+            placeholder="Search US, Germany, NL, SG, JP..."
+          />
+          <button type="button" id="refreshBtn" class="icon-btn" title="Refresh live relays">
+            ↻
+          </button>
+        </div>
+
+        <div class="filter-row" id="regionFilters">
+          <button type="button" class="filter-btn active" data-filter="all">All</button>
+          <button type="button" class="filter-btn" data-filter="fastest">Fastest</button>
+          <button type="button" class="filter-btn" data-filter="americas">US &amp; Americas</button>
+          <button type="button" class="filter-btn" data-filter="europe">Europe / DE</button>
+          <button type="button" class="filter-btn" data-filter="asia">Asia</button>
+        </div>
+
+        <div class="relay-list" id="relayList"></div>
+      </section>
+
+      <!-- TAB 3: SETTINGS -->
+      <section id="tab-settings" class="screen hidden">
+        <div class="settings-list">
+          <button type="button" id="toggleWebrtc" class="setting-row">
+            <div class="setting-copy">
+              <div class="setting-title">WebRTC IP Leak Shield</div>
+              <div class="setting-desc">Blocks STUN UDP leaks so sites only see VPN exit IP</div>
+            </div>
+            <span class="setting-state on" id="webrtcStateText">Enabled</span>
+          </button>
+
+          <button type="button" id="toggleSlowNet" class="setting-row">
+            <div class="setting-copy">
+              <div class="setting-title">Slow Net &amp; Weak Signal Stabilizer</div>
+              <div class="setting-desc">Adaptive timeouts &amp; multi-relay PAC failover on slow Wi-Fi</div>
+            </div>
+            <span class="setting-state on" id="slowNetStateText">Enabled</span>
+          </button>
+
+          <div class="form-block">
+            <label class="form-label" for="bypassInput">Bypass Domains (Direct without VPN, comma separated)</label>
+            <div class="inline-form">
+              <input
+                type="text"
+                id="bypassInput"
+                class="text-input"
+                placeholder="localhost, 127.0.0.1, hbl.com"
+              />
+              <button type="button" id="saveBypassBtn" class="sec-btn">Save</button>
+            </div>
+          </div>
+
+          <div class="form-block">
+            <div class="form-label">Personal Custom Proxy (Optional SOCKS5 / HTTP)</div>
+            <div class="custom-grid">
+              <select id="customScheme" class="text-input">
+                <option value="socks5">SOCKS5</option>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+              </select>
+              <input type="text" id="customHost" class="text-input" placeholder="Host / IP" />
+              <input type="number" id="customPort" class="text-input" placeholder="1080" />
+            </div>
+            <div class="custom-auth-grid">
+              <input type="text" id="customUser" class="text-input" placeholder="Username (optional)" />
+              <input type="password" id="customPass" class="text-input" placeholder="Password (optional)" />
+            </div>
+            <div class="custom-actions">
+              <button type="button" id="saveCustomBtn" class="pri-ghost-btn full-btn">
+                Save Personal Proxy
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Navigation -->
+      <nav class="bottom-nav" aria-label="Extension Navigation">
+        <button type="button" class="nav-btn active" data-tab="connect">Connect</button>
+        <button type="button" class="nav-btn" data-tab="locations">Locations</button>
+        <button type="button" class="nav-btn" data-tab="settings">Settings</button>
+      </nav>
+    </div>
+
+    <script src="bootstrap-relays.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

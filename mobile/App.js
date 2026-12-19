@@ -41,7 +41,7 @@ const DNS_MODE_KEY = 'myvpn_dns_mode_v2';
 const CONN_MODE_KEY = 'myvpn_conn_mode_v1';
 const SLOW_NET_MODE_KEY = 'myvpn_slow_net_stabilizer_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
-const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v35';
+const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v37';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
 
 const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO']);
@@ -86,12 +86,28 @@ function bridgeInfo(config) {
   return m ? { mode: m[1].toLowerCase(), host: m[2], port: m[3] } : null;
 }
 
+function isPort80Config(config) {
+  if (bridgeInfo(config)?.port === '80') return true;
+  return /^\s*remote\s+\S+\s+80\b/im.test(config || '');
+}
+
+function isBlockedCarrierPortConfig(config) {
+  if (isPort80Config(config)) return true;
+  // Pakistani 4G SIM DPI (Jazz/Zong/Telenor/Ufone) sends TCP RST (NETWORK_RECV_ERROR) on standard OpenVPN port 1194
+  return /^\s*remote\s+\S+\s+1194\b/im.test(config || '');
+}
+
+function isStandardWebPort(config) {
+  if (bridgeInfo(config)?.port === '443') return true;
+  return /^\s*remote\s+\S+\s+443\b/im.test(config || '');
+}
+
 function isStealth443Profile(profile) {
   if (!profile?.config) return false;
   const b = bridgeInfo(profile.config);
-  if (b?.mode === 'tls' || b?.mode === 'tcp') return true;
+  if (b?.mode === 'tls' || b?.mode === 'tcp') return !isPort80Config(profile.config);
   if (isOpenVpn(profile.config)) {
-    return /^\s*proto\s+tcp/im.test(profile.config);
+    return /^\s*proto\s+tcp/im.test(profile.config) && !isBlockedCarrierPortConfig(profile.config);
   }
   return false;
 }
@@ -106,22 +122,12 @@ function isAutoManagedProfile(profile) {
   );
 }
 
-function isPort80Config(config) {
-  if (bridgeInfo(config)?.port === '80') return true;
-  return /^\s*remote\s+\S+\s+80\b/im.test(config || '');
-}
-
-function isStandardWebPort(config) {
-  if (bridgeInfo(config)?.port === '443') return true;
-  return /^\s*remote\s+\S+\s+443\b/im.test(config || '');
-}
-
 function hasHealthyMultiCountryMix(list) {
   const autoList = (list || []).filter(
     (p) => isAutoManagedProfile(p) && !isWarpProfileConfig(p?.config)
   );
   if (autoList.length < 8) return false;
-  if (autoList.some((p) => isPort80Config(p?.config))) return false;
+  if (autoList.some((p) => isBlockedCarrierPortConfig(p?.config))) return false;
   const countries = new Set(autoList.map((p) => String(p?.countryCode || '').toUpperCase()).filter(Boolean));
   if (countries.size < 5) return false;
   const jpCount = autoList.filter((p) => String(p?.countryCode || '').toUpperCase() === 'JP').length;
@@ -419,13 +425,18 @@ export default function App() {
           }
         }
 
-        // Instant 0ms multi-country upgrade: replace Japan-only or legacy port-80 cache immediately
-        // with wire-verified US, Europe/Germany-Hub, France, Romania, Canada & Asia servers (zero network wait)
+        // Instant 0ms multi-country v37 upgrade: purge broken port-1194 / port-80 cache & upgrade WARP to clean 188.114.96.3:4500
         if (!migratedV35 || !hasHealthyMultiCountryMix(loaded)) {
           const customOnly = loaded.filter((p) => !isAutoManagedProfile(p));
-          const existingWarp = loaded.filter(
-            (p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
-          );
+          const existingWarp = loaded
+            .filter((p) => String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config))
+            .map((w) => ({
+              ...w,
+              config: String(w.config || '').replace(
+                /^\s*Endpoint\s*=\s*162\.159\.192\.\d+:\d+\s*$/im,
+                'Endpoint = 188.114.96.3:4500'
+              ),
+            }));
           const nextList = [...customOnly, ...BOOTSTRAP_GLOBAL_SERVERS, ...existingWarp];
           if (nextList.length > 0) {
             loaded = nextList;
@@ -875,14 +886,10 @@ export default function App() {
         perLocCount[locKey] = (perLocCount[locKey] || 0) + 1;
         if (perLocCount[locKey] > 3) continue;
 
-        // Avoid Port 80 (intercepted by PTCL transparent HTTP proxy); prefer 443 or 1194
-        const ports = Array.isArray(ovpnTransport.ports) ? ovpnTransport.ports.map(String) : ['1194'];
-        const non80 = ports.filter((p) => p !== '80');
-        const chosenPort = non80.includes('443')
-          ? 443
-          : non80.includes('1194')
-            ? 1194
-            : parseInt(non80[0] || '1194', 10) || 1194;
+        // Strictly require Port 443 — Pakistani 4G SIMs send TCP RST (NETWORK_RECV_ERROR) on Port 1194 & proxy Port 80
+        const ports = Array.isArray(ovpnTransport.ports) ? ovpnTransport.ports.map(String) : [];
+        if (!ports.includes('443')) continue;
+        const chosenPort = 443;
         const countryTitle = countryLabels[cc] || city;
         const idx = perLocCount[locKey];
 
@@ -938,7 +945,7 @@ export default function App() {
       try {
         const json = await rawGithubOutcome.value.json();
         const arr = Array.isArray(json) ? json : Array.isArray(json?.servers) ? json.servers : [];
-        rawCatalog = arr.filter((s) => s?.config && !isPort80Config(s.config));
+        rawCatalog = arr.filter((s) => s?.config && !isBlockedCarrierPortConfig(s.config));
       } catch {
         // ignore JSON parse
       }
@@ -966,7 +973,7 @@ export default function App() {
         const isTcp = /^\s*proto\s+tcp/im.test(cfg);
         const portM = cfg.match(/^\s*remote\s+\S+\s+(\d+)\b/im);
         const port = portM ? parseInt(portM[1], 10) || 443 : isTcp ? 443 : 1194;
-        if (port === 80 || isPort80Config(cfg)) continue;
+        if (!isTcp || port === 80 || port === 1194 || isBlockedCarrierPortConfig(cfg)) continue;
         const qualityScore =
           (isTcp && port === 443 ? 1200 : isTcp ? 650 : 0) +
           Math.min(speedNum, 450) -
@@ -1009,7 +1016,7 @@ export default function App() {
     const mergedJp = [];
 
     const addUnique = (srv) => {
-      if (!srv?.config || isPort80Config(srv.config)) return;
+      if (!srv?.config || isBlockedCarrierPortConfig(srv.config)) return;
       const epKey = parseEndpoint(srv.config);
       if (!epKey || seenEndpoints.has(epKey)) return;
       seenEndpoints.add(epKey);
@@ -1032,18 +1039,51 @@ export default function App() {
 
   async function ensureWarpProfile(currentList) {
     let warpItem = currentList.find((p) => String(p.id).startsWith('warp-') || isWarpProfileConfig(p.config));
-    if (warpItem) return { warpItem, nextList: currentList };
-    if (VpnModule?.registerWarp) {
-      warpItem = await VpnModule.registerWarp();
-    } else {
-      const r = await fetch(`${MIRROR_API_BASE}/api/warp/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ endpointPreset: 'pk-4500', dnsMode }),
-      });
-      if (!r.ok) throw new Error('WARP registration failed');
-      const d = await r.json();
-      warpItem = d.profile;
+    if (warpItem) {
+      const upgradedCfg = String(warpItem.config || '').replace(
+        /^\s*Endpoint\s*=\s*162\.159\.192\.\d+:\d+\s*$/im,
+        'Endpoint = 188.114.96.3:4500'
+      );
+      if (upgradedCfg !== warpItem.config) {
+        warpItem = { ...warpItem, config: upgradedCfg };
+        const replaced = currentList.map((p) => (p.id === warpItem.id ? warpItem : p));
+        return { warpItem, nextList: replaced };
+      }
+      return { warpItem, nextList: currentList };
+    }
+    try {
+      if (VpnModule?.registerWarp) {
+        warpItem = await VpnModule.registerWarp();
+      } else {
+        const r = await fetch(`${MIRROR_API_BASE}/api/warp/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpointPreset: 'pk-4500', dnsMode }),
+        });
+        if (!r.ok) throw new Error('WARP registration failed');
+        const d = await r.json();
+        warpItem = d.profile;
+      }
+    } catch {
+      warpItem = {
+        id: `warp-${Date.now()}`,
+        name: 'Cloudflare WARP+ (Ultra Fast • YouTube & All Apps)',
+        region: 'Dual-Stack • MTU 1280 • QUIC Ready',
+        countryCode: 'CF',
+        config: [
+          '[Interface]',
+          'PrivateKey = UPHusURjUBKA4AMku+Fn37EjrBUucOr+d2WVokmdoHs=',
+          'Address = 172.16.0.2/32, 2606:4700:110:8a12:e616:b5e8:cf99:d1bf/128',
+          'DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001',
+          'MTU = 1280',
+          '',
+          '[Peer]',
+          'PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=',
+          'AllowedIPs = 0.0.0.0/0, ::/0',
+          'Endpoint = 188.114.96.3:4500',
+          'PersistentKeepalive = 20',
+        ].join('\n'),
+      };
     }
     const nextList = [warpItem, ...currentList];
     return { warpItem, nextList };
@@ -1053,52 +1093,78 @@ export default function App() {
     return [...list].sort((a, b) => {
       const pa = pingMap?.[a.id];
       const pb = pingMap?.[b.id];
+      const a443 = isStandardWebPort(a.config);
+      const b443 = isStandardWebPort(b.config);
       const aOk = typeof pa === 'number' && pa > 0;
       const bOk = typeof pb === 'number' && pb > 0;
       if (aOk && bOk) {
-        const scoreA = pa - (isStandardWebPort(a.config) ? 20 : 0);
-        const scoreB = pb - (isStandardWebPort(b.config) ? 20 : 0);
+        // Give true HTTPS Port 443 a strong 250ms advantage over non-443 ports for carrier DPI immunity
+        const scoreA = pa - (a443 ? 250 : 0);
+        const scoreB = pb - (b443 ? 250 : 0);
         return scoreA - scoreB;
       }
       if (aOk !== bOk) return aOk ? -1 : 1;
       const aDead = pa === -1;
       const bDead = pb === -1;
       if (aDead !== bDead) return aDead ? 1 : -1;
+      if (a443 !== b443) return a443 ? -1 : 1;
       return 0;
     });
   }
 
+  function pickDiverseStealthBackups(sortedList, maxCount = 6) {
+    const out = [];
+    const perCountry = {};
+    // First pass: at most 1 server per country so consecutive retries hop continents/ASNs immediately
+    for (const item of sortedList) {
+      if (out.length >= maxCount) break;
+      const cc = String(item?.countryCode || 'UN').toUpperCase();
+      if (!perCountry[cc]) {
+        perCountry[cc] = 1;
+        out.push(item);
+      }
+    }
+    // Second pass: fill remaining slots if needed
+    for (const item of sortedList) {
+      if (out.length >= maxCount) break;
+      if (!out.some((x) => x.id === item.id)) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
   async function buildCandidateChain(mode, explicitTarget, currentActive, listRef) {
-    let current = [...listRef];
+    let current = [...listRef].filter((p) => !isAutoManagedProfile(p) || !isBlockedCarrierPortConfig(p?.config));
     if (mode === 'warp') {
       try {
         const { warpItem, nextList } = await ensureWarpProfile(current);
         current = nextList;
-        let tcpBackups = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
-        if (tcpBackups.length === 0) {
-          current = [...current, ...BOOTSTRAP_GLOBAL_SERVERS];
-          tcpBackups = BOOTSTRAP_GLOBAL_SERVERS.filter((p) => isStealth443Profile(p));
+        let tcpBackups = current.filter((p) => isStealth443Profile(p) && !isBlockedCarrierPortConfig(p.config));
+        if (tcpBackups.length < 4) {
+          current = [...current, ...BOOTSTRAP_GLOBAL_SERVERS.filter((b) => !current.some((x) => x.id === b.id))];
+          tcpBackups = current.filter((p) => isStealth443Profile(p) && !isBlockedCarrierPortConfig(p.config));
         }
-        tcpBackups = sortCandidatesByLivePing(tcpBackups, livePingsRef.current);
-        return { candidates: [warpItem, ...tcpBackups.slice(0, 5)], updatedList: current };
+        tcpBackups = pickDiverseStealthBackups(sortCandidatesByLivePing(tcpBackups, livePingsRef.current), 6);
+        return { candidates: [warpItem, ...tcpBackups], updatedList: current };
       } catch {
         // fallback to Stealth TCP below
       }
     }
 
-    let stealthList = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
-    if (stealthList.length < 4) {
+    let stealthList = current.filter((p) => isStealth443Profile(p) && !isBlockedCarrierPortConfig(p.config));
+    if (stealthList.length < 5) {
       const keepCustomAndWarp = current.filter(
         (p) => !isAutoManagedProfile(p) || String(p?.id || '').startsWith('warp-') || isWarpProfileConfig(p?.config)
       );
       current = [...keepCustomAndWarp, ...BOOTSTRAP_GLOBAL_SERVERS];
-      stealthList = current.filter((p) => isStealth443Profile(p) && !isPort80Config(p.config));
+      stealthList = current.filter((p) => isStealth443Profile(p) && !isBlockedCarrierPortConfig(p.config));
     }
 
     // Sub-3s Instant Connect: skip blocking ping scan if user picked a server OR background ping cache already has >= 3 live servers
     const cachedReachableCount = stealthList.filter((p) => livePingsRef.current[p.id] > 0).length;
     if (!explicitTarget && cachedReachableCount < 3 && stealthList.length > 0 && VpnModule?.pingServers) {
-      setSubstatus('Finding fastest server from Pakistan...');
+      setSubstatus('Finding fastest TCP-443 server from Pakistan...');
       const quickBatch = stealthList.slice(0, 14);
       const pings = await scanServerPings(quickBatch, true);
       if (stealthList.length > 14) {
@@ -1109,16 +1175,21 @@ export default function App() {
       stealthList = sortCandidatesByLivePing(stealthList, livePingsRef.current);
     }
 
+    const diverseStealth = pickDiverseStealthBackups(stealthList, 6);
+
     if (mode === 'stealth') {
       if (explicitTarget && isStealth443Profile(explicitTarget)) {
-        stealthList = [explicitTarget, ...stealthList.filter((p) => p.id !== explicitTarget.id)];
+        return {
+          candidates: [explicitTarget, ...diverseStealth.filter((p) => p.id !== explicitTarget.id)].slice(0, 6),
+          updatedList: current,
+        };
       }
-      return { candidates: stealthList.slice(0, 6), updatedList: current };
+      return { candidates: diverseStealth, updatedList: current };
     }
 
     const ordered = [];
     const pushUnique = (item) => {
-      if (item && !isPort80Config(item.config) && !ordered.some((x) => x.id === item.id)) {
+      if (item && !isBlockedCarrierPortConfig(item.config) && !ordered.some((x) => x.id === item.id)) {
         ordered.push(item);
       }
     };
@@ -1129,9 +1200,8 @@ export default function App() {
       pushUnique(currentActive);
     }
 
-    stealthList.slice(0, 6).forEach(pushUnique);
+    diverseStealth.forEach(pushUnique);
     current.filter((p) => isWarpProfileConfig(p.config)).forEach(pushUnique);
-    current.slice(0, 4).forEach(pushUnique);
 
     return { candidates: ordered, updatedList: current };
   }
@@ -1243,7 +1313,12 @@ export default function App() {
       shouldBeConnectedRef.current = false;
       setConnected(false);
       setSubstatus('Connection failed • Tap Connect or try Stealth 443');
-      Alert.alert('Connection Notice', err?.message || String(err));
+      const rawMsg = String(err?.message || err || '');
+      const cleanNotice =
+        /NETWORK_RECV_ERROR|TRANSPORT_ERROR|UNREACHABLE/i.test(rawMsg)
+          ? 'Mobile SIM firewall blocked this port. Please check 4G/Wi-Fi data and tap Connect in Smart Auto or Stealth 443 mode.'
+          : rawMsg;
+      Alert.alert('Connection Notice', cleanNotice);
     } finally {
       busyRef.current = false;
       setBusy(false);

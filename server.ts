@@ -4,6 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
+import {
+  buildChromeExtensionZipBuffer,
+  getVerifiedExtensionRelays,
+} from './server/extensionPackager.ts';
+import {
+  buildAppleDnsMobileConfig,
+  findEmbeddedServerById,
+  generateIosWarpConf,
+  tuneOpenVpnForIosConnect,
+} from './server/iosProvisioner.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -172,13 +182,10 @@ async function fetchRiseupDedicatedRelays(): Promise<CachedVpnGate['servers']> {
       const limit = cc === 'NL' ? 3 : 2;
       if (perLocationCount[locKey] > limit) continue;
 
-      const ports = ovpnTransport.ports || ['1194'];
-      // Avoid port 80 so Pakistani ISP transparent HTTP proxies never intercept raw OpenVPN TCP handshakes
-      const chosenPort = ports.includes('443')
-        ? 443
-        : ports.includes('1194')
-          ? 1194
-          : Number.parseInt(ports.find((p) => p !== '80') || '1194', 10) || 1194;
+      const ports = ovpnTransport.ports || [];
+      // Strictly require TCP 443 — Pakistani 4G SIM DPI sends TCP RST (NETWORK_RECV_ERROR) on port 1194 & transparent-proxies port 80
+      if (!ports.includes('443')) continue;
+      const chosenPort = 443;
       const countryTitle = countryLabels[cc] || city;
       const idx = perLocationCount[locKey];
 
@@ -672,6 +679,149 @@ async function startServer() {
       apkSizeMb,
       apkQrDataUrl,
     });
+  });
+
+  app.get('/api/extension/relays', async (_req, res) => {
+    try {
+      const relays = await getVerifiedExtensionRelays();
+      res.json({
+        count: relays.length,
+        version: '1.0.36',
+        updatedAt: new Date().toISOString(),
+        relays,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load extension relays';
+      res.status(502).json({ error: msg, relays: [] });
+    }
+  });
+
+  app.get('/api/extension/download', async (req, res) => {
+    try {
+      const extDir = path.join(__dirname, 'chrome-extension');
+      if (!fs.existsSync(extDir)) {
+        res.status(404).json({ error: 'Chrome extension directory not found' });
+        return;
+      }
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      const originUrl = host ? `${proto}://${host}` : undefined;
+
+      const zipBuf = await buildChromeExtensionZipBuffer(extDir, originUrl);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="MyVPN-Chrome-Extension.zip"');
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build Chrome Extension ZIP';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/ios/dns-shield.mobileconfig', (req, res) => {
+    const mode = req.query.mode === 'adblock' ? 'adblock' : 'cloudflare';
+    const xml = buildAppleDnsMobileConfig(mode);
+    const filename =
+      mode === 'adblock'
+        ? 'MyVPN-iOS-AdBlock-DNS.mobileconfig'
+        : 'MyVPN-iOS-1.1.1.1-Shield.mobileconfig';
+    res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(xml);
+  });
+
+  app.get('/api/ios/warp.conf', async (req, res) => {
+    try {
+      const preset = typeof req.query.preset === 'string' ? req.query.preset : 'pk-4500';
+      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
+      const conf = await generateIosWarpConf(preset, dns);
+      res.setHeader('Content-Type', 'application/x-wireguard-profile; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="MyVPN-iOS-WARP.conf"');
+      res.send(conf);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate iOS WARP+ tunnel';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/ios/openvpn/:serverFile', async (req, res) => {
+    try {
+      const rawParam = String(req.params.serverFile || '').replace(/\.ovpn$/i, '');
+      const dns = typeof req.query.dns === 'string' ? req.query.dns : 'cloudflare';
+
+      let hit: { id: string; countryCode: string; country: string; config: string } | null = null;
+      if (vpnGateCache && vpnGateCache.servers.length > 0) {
+        const live = vpnGateCache.servers.find((s) => s.id === rawParam);
+        if (live?.config) {
+          hit = {
+            id: live.id,
+            countryCode: live.countryCode,
+            country: live.country,
+            config: live.config,
+          };
+        }
+      }
+      if (!hit) {
+        hit = findEmbeddedServerById(path.join(__dirname, 'public'), rawParam);
+      }
+      if (!hit) {
+        const liveList = await fetchLiveVpnGateServers();
+        const found = liveList.find((s) => s.id === rawParam) || liveList[0];
+        if (found?.config) {
+          hit = {
+            id: found.id,
+            countryCode: found.countryCode,
+            country: found.country,
+            config: found.config,
+          };
+        }
+      }
+
+      if (!hit) {
+        res.status(404).json({ error: 'iOS OpenVPN server profile not found' });
+        return;
+      }
+
+      const iosOvpn = tuneOpenVpnForIosConnect(hit.config, dns);
+      const safeCc = hit.countryCode.replace(/[^A-Z0-9]/gi, '').toUpperCase() || 'GLOBAL';
+      res.setHeader('Content-Type', 'application/x-openvpn-profile; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="MyVPN-iOS-${safeCc}.ovpn"`
+      );
+      res.send(iosOvpn);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to export iOS OpenVPN profile';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/ios/:fileName', (req, res, next) => {
+    const safeName = path.basename(String(req.params.fileName || ''));
+    if (!safeName || !/\.(conf|ovpn|mobileconfig)$/i.test(safeName)) {
+      next();
+      return;
+    }
+    const candidatePublic = path.join(__dirname, 'public', 'ios', safeName);
+    const candidateDist = path.join(__dirname, 'dist', 'ios', safeName);
+    const targetPath = fs.existsSync(candidatePublic)
+      ? candidatePublic
+      : fs.existsSync(candidateDist)
+        ? candidateDist
+        : null;
+    if (!targetPath) {
+      res.status(404).json({ error: 'iOS file not found' });
+      return;
+    }
+    if (safeName.endsWith('.mobileconfig')) {
+      res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
+    } else if (safeName.endsWith('.conf')) {
+      res.setHeader('Content-Type', 'application/x-wireguard-profile; charset=utf-8');
+    } else {
+      res.setHeader('Content-Type', 'application/x-openvpn-profile; charset=utf-8');
+    }
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.sendFile(targetPath);
   });
 
   const distPath = path.join(__dirname, 'dist');

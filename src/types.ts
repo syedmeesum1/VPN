@@ -53,3 +53,24 @@ export interface ReleaseInfoResponse {
   apkSizeMb: string | null;
   apkQrDataUrl?: string | null;
 }
+
+export interface ExtensionRelayItem {
+  id: string;
+  name: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  host: string;
+  port: number;
+  scheme: 'socks5' | 'http' | 'https';
+  pingMs: number;
+  region: string;
+}
+
+export interface ExtensionRelaysResponse {
+  count: number;
+  version: string;
+  updatedAt: string;
+  relays: ExtensionRelayItem[];
+}
+

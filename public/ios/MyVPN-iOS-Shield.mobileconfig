@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>DNSSettings</key>
+      <dict>
+        <key>DNSProtocol</key>
+        <string>HTTPS</string>
+        <key>ServerAddresses</key>
+        <array>
+          <string>1.1.1.1</string>
+          <string>1.0.0.1</string>
+          <string>2606:4700:4700::1111</string>
+          <string>2606:4700:4700::1001</string>
+        </array>
+        <key>ServerURL</key>
+        <string>https://cloudflare-dns.com/dns-query</string>
+      </dict>
+      <key>OnDemandRules</key>
+      <array>
+        <dict>
+          <key>Action</key>
+          <string>Connect</string>
+        </dict>
+      </array>
+      <key>PayloadDescription</key>
+      <string>Encrypts all iPhone &amp; iPad DNS traffic over HTTPS (DoH) to bypass ISP DNS poisoning and domain blocks.</string>
+      <key>PayloadDisplayName</key>
+      <string>MyVPN iOS 1.1.1.1 Encrypted DNS Shield</string>
+      <key>PayloadIdentifier</key>
+      <string>com.example.myvpn.ios.dns.cloudflare</string>
+      <key>PayloadType</key>
+      <string>com.apple.dnsSettings.managed</string>
+      <key>PayloadUUID</key>
+      <string>2C71A5B3-0D48-4F61-A890-5B3D1E07F6C1</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>ProhibitDisablement</key>
+      <false/>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>MyVPN Native iOS Encrypted DNS-over-HTTPS Shield for iPhone and iPad (iOS 14+).</string>
+  <key>PayloadDisplayName</key>
+  <string>MyVPN iOS 1.1.1.1 Encrypted DNS Shield</string>
+  <key>PayloadIdentifier</key>
+  <string>com.example.myvpn.ios.profile.cloudflare</string>
+  <key>PayloadOrganization</key>
+  <string>MyVPN Personal Suite</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>7A9F4B1E-6C20-4B8E-9D31-8F52E104C9A1</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>

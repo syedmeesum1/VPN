@@ -12,9 +12,19 @@
       "resizeMode": "contain",
       "backgroundColor": "#0B0F19"
     },
+    "ios": {
+      "bundleIdentifier": "com.example.myvpn",
+      "buildNumber": "37",
+      "supportsTablet": true,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "UIBackgroundModes": ["network-authentication", "fetch"],
+        "NSCameraUsageDescription": "Allow MyVPN to scan WireGuard and WARP+ QR codes on iPhone and iPad."
+      }
+    },
     "android": {
       "package": "com.example.myvpn",
-      "versionCode": 36,
+      "versionCode": 37,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0B0F19"

@@ -10,10 +10,23 @@ import {
   ChevronRight,
   Smartphone,
   ExternalLink,
+  Laptop,
+  Copy,
+  Check,
+  Share,
 } from 'lucide-react';
-import type { ReleaseInfoResponse, VpnServerProfile } from './types';
+import type {
+  ExtensionRelayItem,
+  ExtensionRelaysResponse,
+  ReleaseInfoResponse,
+  VpnServerProfile,
+  WarpGenerateResponse,
+  WarpPresetId,
+} from './types';
+import { usePWAInstall } from './usePWAInstall';
 
-type MobileTab = 'connect' | 'locations' | 'settings' | 'apk';
+type AppTab = 'connect' | 'locations' | 'settings' | 'ios' | 'extension' | 'apk';
+type CompanionPanel = 'ios' | 'extension' | 'apk';
 type ConnectionMode = 'smart' | 'stealth' | 'warp';
 type DnsChoice = 'cloudflare' | 'adblock';
 type RegionFilter = 'all' | 'fastest' | 'americas' | 'europe' | 'asia';
@@ -34,7 +47,12 @@ function formatTimer(totalSec: number) {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<MobileTab>('connect');
+  const { isInstallable, isInstalled, isIOS, isOnline, install } = usePWAInstall();
+
+  const [activeTab, setActiveTab] = useState<AppTab>('ios');
+  const [companionMode, setCompanionMode] = useState<CompanionPanel>('ios');
+  const [showIosHomeGuide, setShowIosHomeGuide] = useState(false);
+
   const [connMode, setConnMode] = useState<ConnectionMode>('smart');
   const [dnsMode, setDnsMode] = useState<DnsChoice>('cloudflare');
   const [slowNetStabilizer, setSlowNetStabilizer] = useState(true);
@@ -54,6 +72,17 @@ export function App() {
   const [release, setRelease] = useState<ReleaseInfoResponse | null>(null);
   const [loadingRelease, setLoadingRelease] = useState(true);
   const [qrFailed, setQrFailed] = useState(false);
+
+  const [extRelays, setExtRelays] = useState<ExtensionRelayItem[]>([]);
+  const [loadingExtRelays, setLoadingExtRelays] = useState(true);
+  const [copiedChromeUrl, setCopiedChromeUrl] = useState(false);
+
+  // iOS WARP+ QR & Profile State
+  const [iosWarpPreset, setIosWarpPreset] = useState<WarpPresetId>('pk-4500');
+  const [iosWarpData, setIosWarpData] = useState<WarpGenerateResponse | null>(null);
+  const [loadingIosWarp, setLoadingIosWarp] = useState(false);
+  const [iosQrFailed, setIosQrFailed] = useState(false);
+  const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
 
   const warpBuiltin: VpnServerProfile = useMemo(
     () => ({
@@ -77,7 +106,6 @@ export function App() {
   const loadMobileRelays = async () => {
     setLoadingServers(true);
     try {
-      // Load embedded multi-country catalog immediately so 10+ countries appear with zero delay
       let fallbackGlobal: VpnServerProfile[] = [];
       try {
         const snapRes = await fetch('/servers-global.json');
@@ -99,7 +127,7 @@ export function App() {
           }
         }
       } catch {
-        // continue to live API below
+        // continue to live API
       }
 
       const res = await fetch('/api/servers/vpngate');
@@ -140,9 +168,52 @@ export function App() {
     }
   };
 
+  const loadExtensionRelays = async () => {
+    setLoadingExtRelays(true);
+    try {
+      const res = await fetch('/api/extension/relays');
+      if (res.ok) {
+        const data = (await res.json()) as ExtensionRelaysResponse;
+        if (Array.isArray(data?.relays) && data.relays.length > 0) {
+          setExtRelays(data.relays);
+        }
+      }
+    } catch {
+      // keep existing relays
+    } finally {
+      setLoadingExtRelays(false);
+    }
+  };
+
+  const generateFreshIosWarpQr = async (presetOverride?: WarpPresetId) => {
+    const targetPreset = presetOverride || iosWarpPreset;
+    setLoadingIosWarp(true);
+    setIosQrFailed(false);
+    try {
+      const res = await fetch('/api/warp/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpointPreset: targetPreset,
+          dnsMode,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as WarpGenerateResponse;
+        setIosWarpData(data);
+      }
+    } catch {
+      // direct .conf endpoint still works on click
+    } finally {
+      setLoadingIosWarp(false);
+    }
+  };
+
   useEffect(() => {
     loadMobileRelays();
     loadApkRelease();
+    loadExtensionRelays();
+    generateFreshIosWarpQr('pk-4500');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -157,11 +228,59 @@ export function App() {
     return () => window.clearInterval(id);
   }, [simConnected]);
 
+  const handleSelectNav = (tab: AppTab) => {
+    setActiveTab(tab);
+    if (tab === 'ios') setCompanionMode('ios');
+    if (tab === 'extension') setCompanionMode('extension');
+    if (tab === 'apk') setCompanionMode('apk');
+  };
+
+  const handleCopyChromeExtensionsUrl = async () => {
+    try {
+      await navigator.clipboard.writeText('chrome://extensions');
+      setCopiedChromeUrl(true);
+      window.setTimeout(() => setCopiedChromeUrl(false), 1800);
+    } catch {
+      setCopiedChromeUrl(false);
+    }
+  };
+
+  const handleCopyDirectLink = async (key: string, url: string) => {
+    try {
+      const fullUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedLinkKey(key);
+      window.setTimeout(() => {
+        setCopiedLinkKey((prev) => (prev === key ? null : prev));
+      }, 1800);
+    } catch {
+      setCopiedLinkKey(null);
+    }
+  };
+
+  const handleInstallHomeScreenApp = async () => {
+    if (isInstallable) {
+      await install();
+      return;
+    }
+    setShowIosHomeGuide(true);
+  };
+
   const allServers = servers.length > 0 ? servers : [warpBuiltin];
   const activeServer = allServers.find((s) => s.id === selectedId) || allServers[0];
+  const activeOvpnServer =
+    allServers.find((s) => s.id === selectedId && s.id !== 'warp-primary') ||
+    allServers.find((s) => s.id !== 'warp-primary') ||
+    activeServer;
+
   const countryCount = useMemo(
     () => new Set(allServers.map((s) => s.countryCode).filter((c) => c && c !== 'CF')).size,
     [allServers]
+  );
+
+  const extCountryCount = useMemo(
+    () => new Set(extRelays.map((r) => r.countryCode)).size,
+    [extRelays]
   );
 
   const filteredServers = useMemo(() => {
@@ -227,7 +346,32 @@ export function App() {
   };
 
   const apkDirectHref =
-    release?.apkDownloadUrl || 'https://github.com/syedmeesum1/VPN/releases/latest';
+    release?.apkDownloadUrl ||
+    'https://github.com/syedmeesum1/VPN/releases/latest/download/MyVPN.apk';
+  const extensionZipHref = '/api/extension/download';
+  const iosWarpConfHref = `/api/ios/warp.conf?preset=${encodeURIComponent(iosWarpPreset)}&dns=${encodeURIComponent(dnsMode)}`;
+  const iosOvpnHref = `/api/ios/openvpn/${encodeURIComponent(activeOvpnServer.id)}.ovpn?dns=${encodeURIComponent(dnsMode)}`;
+  const iosMobileConfigHref = `/api/ios/dns-shield.mobileconfig?mode=${encodeURIComponent(dnsMode)}`;
+
+  const leftScreenTab: 'connect' | 'locations' | 'settings' =
+    activeTab === 'locations' || activeTab === 'settings' ? activeTab : 'connect';
+
+  const isCompanionFocusedOnMobile =
+    activeTab === 'ios' || activeTab === 'extension' || activeTab === 'apk';
+
+  const headerPrimaryHref =
+    companionMode === 'apk'
+      ? apkDirectHref
+      : companionMode === 'extension'
+        ? extensionZipHref
+        : iosWarpConfHref;
+
+  const headerPrimaryLabel =
+    companionMode === 'apk'
+      ? 'Download APK'
+      : companionMode === 'extension'
+        ? 'Download Extension'
+        : 'Get iOS Profile';
 
   return (
     <div className="min-h-screen w-full overflow-x-hidden bg-[#090D16] text-slate-100 flex flex-col pb-20 lg:pb-0">
@@ -235,10 +379,10 @@ export function App() {
       <header className="sticky top-0 z-30 h-[52px] px-4 sm:px-8 border-b border-[#222F48]/80 bg-[#090D16]/90 backdrop-blur-md flex items-center justify-between gap-4 sm:gap-8">
         <button
           type="button"
-          onClick={() => setActiveTab('connect')}
+          onClick={() => handleSelectNav('connect')}
           className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          MyVPN Mobile
+          MyVPN
         </button>
 
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
@@ -246,14 +390,15 @@ export function App() {
             [
               { id: 'connect', label: 'Connect' },
               { id: 'locations', label: 'Locations' },
-              { id: 'settings', label: 'Settings' },
-              { id: 'apk', label: 'Install APK' },
+              { id: 'ios', label: 'iOS / iPhone' },
+              { id: 'extension', label: 'Chrome Ext' },
+              { id: 'apk', label: 'Android APK' },
             ] as const
           ).map((item) => (
             <button
               key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => handleSelectNav(item.id)}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === item.id
                   ? 'text-[#00D2B4] underline underline-offset-8 decoration-2'
@@ -267,34 +412,40 @@ export function App() {
 
         <div className="shrink-0">
           <a
-            href={apkDirectHref}
-            target="_blank"
-            rel="noopener noreferrer"
+            href={headerPrimaryHref}
+            target={companionMode === 'apk' ? '_blank' : undefined}
+            rel={companionMode === 'apk' ? 'noopener noreferrer' : undefined}
             className="min-h-[40px] px-3.5 sm:px-4 py-2 rounded-xl bg-[#00D2B4] text-[#05221D] text-xs font-bold inline-flex items-center gap-1.5 sm:gap-2 hover:bg-[#19e3c6] transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5 shrink-0" />
-            <span>Download APK</span>
+            <span>{headerPrimaryLabel}</span>
           </a>
         </div>
       </header>
 
-      {/* Responsive Mobile-First Canvas: 320px-430px phone touch ergonomics + 2-column lg: desktop */}
+      {/* Non-intrusive offline indicator for installed iOS/Android PWA */}
+      {!isOnline && (
+        <div className="bg-amber-500/15 border-b border-amber-400/30 px-4 py-2 text-center text-xs text-amber-200">
+          Offline Mode — Cached locations and profiles remain accessible.
+        </div>
+      )}
+
+      {/* Responsive Mobile-First & 1440px Desktop 2-Column Workspace */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-8 py-4 sm:py-6 lg:py-10">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-          {/* Left / Primary Column: Interactive Android Mobile Application UI */}
+          {/* Left Column: Interactive VPN Tunnel Console */}
           <section
             className={`lg:col-span-7 min-w-0 rounded-2xl sm:rounded-3xl bg-[#121929] border border-[#222F48] p-4 sm:p-7 flex flex-col justify-between ${
-              activeTab === 'apk' ? 'hidden lg:flex' : 'flex'
+              isCompanionFocusedOnMobile ? 'hidden lg:flex' : 'flex'
             }`}
           >
-            {/* Mobile App Top Header Row */}
             <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#222F48]">
               <div className="min-w-0 flex-1">
                 <h1 className="text-base sm:text-lg font-bold text-slate-50 tracking-tight truncate">
-                  MyVPN for Android
+                  MyVPN Personal Tunnel
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.36'} · {Math.max(countryCount, 10)} Countries · Slow-Net Ready
+                  {release?.tagName || 'v1.0.37'} · {Math.max(countryCount, 9)} Countries · iOS, Android &amp; Chrome
                 </p>
               </div>
               <span
@@ -311,9 +462,8 @@ export function App() {
             </div>
 
             {/* SCREEN 1: CONNECT */}
-            {(activeTab === 'connect' || activeTab === 'apk') && (
+            {leftScreenTab === 'connect' && (
               <div className="py-4 sm:py-5 space-y-5 sm:space-y-6 flex-1 flex flex-col justify-between">
-                {/* Smart Protocol Mode Segmented Control */}
                 <div>
                   <div className="grid grid-cols-3 gap-1 sm:gap-1.5 p-1 rounded-2xl bg-[#090D16] border border-[#222F48]">
                     {(
@@ -351,12 +501,11 @@ export function App() {
                     {connMode === 'smart'
                       ? 'Instant low-ping connect across US, Europe / Germany Hub & Asia'
                       : connMode === 'stealth'
-                        ? 'Encrypted TCP tunnel to bypass strict PTCL, Wi-Fi & SIM firewalls'
-                        : 'Cloudflare Dual-Stack MTU 1280 tunnel for YouTube HD & Telegram'}
+                        ? 'Encrypted TCP-443 & SOCKS5 tunnel for strict Wi-Fi & SIM firewalls'
+                        : 'Cloudflare Dual-Stack MTU 1280 tunnel for iPhone, Android & YouTube HD'}
                   </p>
                 </div>
 
-                {/* Tactile Mobile Shield Power Button */}
                 <div className="flex flex-col items-center py-1 sm:py-2">
                   <button
                     type="button"
@@ -387,16 +536,15 @@ export function App() {
                     {simConnecting
                       ? `Connecting to ${activeServer.name}...`
                       : simConnected
-                        ? `Active on Android preview · ${activeServer.name}`
-                        : 'Interactive Mobile Preview · Install APK on phone for device-wide VPN'}
+                        ? `Protected preview · ${activeServer.name}`
+                        : 'Select any country below to export for iPhone, Chrome Extension, or Android'}
                   </p>
                 </div>
 
-                {/* Active Location + Live App Reachability */}
                 <div className="space-y-4 pt-3 border-t border-[#222F48]">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs text-slate-400">Active Mobile Location</div>
+                      <div className="text-xs text-slate-400">Active Exit Location</div>
                       <div className="text-sm font-semibold text-slate-100 truncate mt-0.5">
                         {countryFlag(activeServer.countryCode)} {activeServer.name}
                       </div>
@@ -419,7 +567,7 @@ export function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('locations')}
+                        onClick={() => handleSelectNav('locations')}
                         className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl bg-[#192236] text-xs font-semibold text-[#00D2B4] hover:bg-[#202c46] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         Locations ({allServers.length})
@@ -437,13 +585,13 @@ export function App() {
                     <div className="min-w-0">
                       <div className="text-[11px] sm:text-xs text-slate-400 truncate">Telegram</div>
                       <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
-                        {simConnected ? `${(activeServer.pingNum || 95) + 24} ms` : 'MTProto Ready'}
+                        {simConnected ? `${(activeServer.pingNum || 95) + 24} ms` : 'iOS & Android'}
                       </div>
                     </div>
                     <div className="min-w-0">
-                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">18+ &amp; Web</div>
+                      <div className="text-[11px] sm:text-xs text-slate-400 truncate">DNS &amp; WebRTC</div>
                       <div className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums text-slate-100 mt-1 truncate">
-                        {simConnected ? 'Unfiltered' : '1.1.1.1 Shield'}
+                        {simConnected ? 'DoH Protected' : '1.1.1.1 Shield'}
                       </div>
                     </div>
                   </div>
@@ -452,7 +600,7 @@ export function App() {
             )}
 
             {/* SCREEN 2: LOCATIONS */}
-            {activeTab === 'locations' && (
+            {leftScreenTab === 'locations' && (
               <div className="py-4 sm:py-5 space-y-3.5 flex-1 flex flex-col min-w-0">
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1 min-w-0">
@@ -469,14 +617,13 @@ export function App() {
                     type="button"
                     onClick={loadMobileRelays}
                     disabled={loadingServers}
-                    aria-label="Refresh mobile servers"
+                    aria-label="Refresh servers"
                     className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-200 hover:border-[#00D2B4] inline-flex items-center justify-center shrink-0 cursor-pointer"
                   >
                     <RefreshCw className={`h-4 w-4 ${loadingServers ? 'animate-spin' : ''}`} />
                   </button>
                 </div>
 
-                {/* Single-line scrollable region filter controls (Zero two-line wrapping on 320px phones) */}
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-0.5 px-0.5">
                   {(
                     [
@@ -533,7 +680,7 @@ export function App() {
                                 isSelected ? 'text-[#00D2B4]' : 'text-slate-400'
                               }`}
                             >
-                              {isSelected ? (simConnected ? 'Live' : 'Selected') : 'Connect'}
+                              {isSelected ? (simConnected ? 'Live' : 'Selected') : 'Select'}
                             </span>
                             <ChevronRight className="h-4 w-4 text-slate-500 shrink-0" />
                           </div>
@@ -545,8 +692,8 @@ export function App() {
               </div>
             )}
 
-            {/* SCREEN 3: MOBILE SETTINGS */}
-            {activeTab === 'settings' && (
+            {/* SCREEN 3: SETTINGS */}
+            {leftScreenTab === 'settings' && (
               <div className="py-4 sm:py-5 divide-y divide-[#222F48] flex-1">
                 <button
                   type="button"
@@ -561,8 +708,8 @@ export function App() {
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
                       {dnsMode === 'cloudflare'
-                        ? 'Encrypted 1.1.1.1 DNS for YouTube 4K QUIC & Telegram'
-                        : 'Blocks popup ads on 18+ sites while keeping all sites unblocked'}
+                        ? 'Encrypted 1.1.1.1 DoH DNS for iPhone, Android & Chrome'
+                        : 'Blocks popup ads while keeping all apps and websites unblocked'}
                     </div>
                   </div>
                   <span className="text-xs font-semibold text-[#00D2B4] whitespace-nowrap shrink-0">
@@ -580,7 +727,7 @@ export function App() {
                       Slow Net &amp; Weak Signal Stabilizer
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      MTU 1360 anti-fragmentation, Persist-TUN &amp; TCP_NODELAY prevent drops on weak 3G/4G &amp; slow Wi-Fi
+                      MTU 1360 anti-fragmentation on iOS/Android &amp; multi-relay PAC failover on Chrome
                     </div>
                   </div>
                   <span
@@ -599,10 +746,10 @@ export function App() {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-slate-100">
-                      Auto-Reconnect Native Watchdog
+                      On-Demand Reconnect &amp; Leak Shield
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Heals VPN automatically across Wi-Fi and 4G SIM switches
+                      Keeps tunnel active across iPhone Wi-Fi / 4G switches and blocks WebRTC leaks
                     </div>
                   </div>
                   <span
@@ -624,7 +771,7 @@ export function App() {
                       Background Anti-Kill Service
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Single-process foreground lock keeps VPN active inside YouTube &amp; games
+                      Persistent keepalive prevents tunnel idle drops inside YouTube &amp; WhatsApp
                     </div>
                   </div>
                   <span
@@ -635,14 +782,9 @@ export function App() {
                     {batteryUnrestricted ? 'Active' : 'Tap to Allow'}
                   </span>
                 </button>
-
-                <div className="py-4 text-xs text-slate-400 leading-relaxed">
-                  Split Tunneling default keeps YouTube, Telegram, Chrome, and all installed apps protected inside the encrypted Android <code className="text-slate-200">VpnService</code> tunnel.
-                </div>
               </div>
             )}
 
-            {/* Mobile Card Bottom Switcher (Desktop Convenience) */}
             <div className="hidden lg:grid grid-cols-3 gap-2 pt-4 border-t border-[#222F48]">
               {(
                 [
@@ -652,7 +794,7 @@ export function App() {
                 ] as const
               ).map((t) => {
                 const Icon = t.icon;
-                const active = activeTab === t.id || (activeTab === 'apk' && t.id === 'connect');
+                const active = leftScreenTab === t.id;
                 return (
                   <button
                     key={t.id}
@@ -672,120 +814,564 @@ export function App() {
             </div>
           </section>
 
-          {/* Right / Companion Column: Direct Android Mobile APK Installer & QR */}
+          {/* Right / Companion Column: iOS (iPhone & iPad) · Chrome Extension · Android APK */}
           <section
-            className={`lg:col-span-5 min-w-0 rounded-2xl sm:rounded-3xl bg-[#121929] border border-[#222F48] p-4 sm:p-7 flex flex-col justify-between space-y-6 ${
-              activeTab === 'apk' ? 'flex' : 'hidden lg:flex'
+            className={`lg:col-span-5 min-w-0 rounded-2xl sm:rounded-3xl bg-[#121929] border border-[#222F48] p-4 sm:p-7 flex flex-col justify-between space-y-5 ${
+              isCompanionFocusedOnMobile ? 'flex' : 'hidden lg:flex'
             }`}
           >
-            <div className="space-y-4">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Smartphone className="h-5 w-5 text-[#00D2B4] shrink-0" />
-                  <h2
-                    className="text-lg sm:text-xl font-bold text-slate-50 tracking-tight truncate"
-                    style={{ textWrap: 'balance' }}
-                  >
-                    Install MyVPN Android APK
-                  </h2>
-                </div>
+            {/* 3-Platform Segmented Control */}
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#090D16] border border-[#222F48]">
+              {(
+                [
+                  { id: 'ios', label: 'iOS / iPhone' },
+                  { id: 'extension', label: 'Chrome Ext' },
+                  { id: 'apk', label: 'Android APK' },
+                ] as const
+              ).map((p) => (
                 <button
+                  key={p.id}
                   type="button"
-                  onClick={loadApkRelease}
-                  disabled={loadingRelease}
-                  aria-label="Refresh APK build status"
-                  className="min-h-[44px] min-w-[44px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                  onClick={() => {
+                    setCompanionMode(p.id);
+                    if (isCompanionFocusedOnMobile) setActiveTab(p.id);
+                  }}
+                  className={`min-h-[40px] px-2 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    companionMode === p.id
+                      ? 'bg-[#00D2B4] text-[#05221D]'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
                 >
-                  <RefreshCw className={`h-4 w-4 ${loadingRelease ? 'animate-spin' : ''}`} />
+                  {p.label}
                 </button>
-              </div>
+              ))}
+            </div>
 
-              <p className="text-sm text-slate-400 leading-relaxed">
-                Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with sub-3s parallel tunnel connect, embedded US / Europe (Germany Hub) / France / Romania / Canada / Asia servers, MTU 1280 YouTube QUIC engine, and in-app auto-updater.
-              </p>
-
-              {/* Scannable Phone Camera QR for Direct MyVPN.apk Download */}
-              <div className="py-4 flex flex-col items-center border-t border-b border-[#222F48]">
-                {loadingRelease ? (
-                  <div className="h-44 w-44 rounded-2xl bg-[#192236] animate-pulse" />
-                ) : release?.apkQrDataUrl && !qrFailed ? (
-                  <div className="rounded-2xl bg-white p-3">
-                    <img
-                      src={release.apkQrDataUrl}
-                      alt="Scan with Android phone camera to download MyVPN.apk"
-                      referrerPolicy="no-referrer"
-                      onError={() => setQrFailed(true)}
-                      className="h-40 w-40 sm:h-44 sm:w-44 object-contain"
-                    />
+            {/* PANEL 1: iOS / iPhone & iPad */}
+            {companionMode === 'ios' && (
+              <>
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2
+                        className="text-lg sm:text-xl font-bold text-slate-50 tracking-tight truncate"
+                        style={{ textWrap: 'balance' }}
+                      >
+                        MyVPN for iOS (iPhone &amp; iPad)
+                      </h2>
+                      <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                        System-Wide VPN · Home Screen App · Zero Apple Fee
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => generateFreshIosWarpQr()}
+                      disabled={loadingIosWarp}
+                      aria-label="Generate fresh iPhone WARP+ QR"
+                      className="min-h-[44px] min-w-[44px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${loadingIosWarp ? 'animate-spin' : ''}`} />
+                    </button>
                   </div>
-                ) : (
-                  <div className="h-44 w-44 rounded-2xl bg-[#090D16] border border-[#222F48] flex flex-col items-center justify-center p-4 text-center">
-                    <Smartphone className="h-8 w-8 text-[#00D2B4] mb-2" />
-                    <span className="text-xs text-slate-300 font-medium">
-                      Direct Android APK Ready Below
+
+                  {/* In-App PWA Home Screen Install Prompt (hides automatically once installed standalone) */}
+                  {!isInstalled && (
+                    <div className="py-3 border-t border-b border-[#222F48] flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-100">
+                          Install MyVPN App on iPhone Home Screen
+                        </div>
+                        <div className="text-[11.5px] text-slate-400 mt-0.5">
+                          {isIOS
+                            ? 'Open full-screen from your iPhone Home Screen anytime'
+                            : 'Install standalone MyVPN web app on your device'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleInstallHomeScreenApp}
+                        className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#192236] text-[#00D2B4] text-xs font-semibold hover:bg-[#202c46] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Share className="h-3.5 w-3.5 shrink-0" />
+                        <span>{isInstallable ? 'Install App' : 'Add to iPhone'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* iPhone Port Preset Selector + Scannable WireGuard QR */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-300 font-semibold">
+                        iPhone WARP+ Port (Bypasses ISP Blocks)
+                      </span>
+                      <span className="text-slate-400 font-mono tabular-nums">MTU 1280</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'pk-4500', label: 'UDP 4500' },
+                          { id: 'pk-500', label: 'UDP 500' },
+                          { id: 'pk-1701', label: '4G 1701' },
+                        ] as const
+                      ).map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setIosWarpPreset(preset.id);
+                            generateFreshIosWarpQr(preset.id);
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-mono font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                            iosWarpPreset === preset.id
+                              ? 'bg-[#00D2B4] text-[#05221D]'
+                              : 'bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-slate-100'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Live Scannable iPhone WireGuard QR */}
+                  <div className="py-3 flex flex-col items-center border-t border-b border-[#222F48]">
+                    {loadingIosWarp ? (
+                      <div className="h-40 w-40 rounded-2xl bg-[#192236] animate-pulse" />
+                    ) : iosWarpData?.qrDataUrl && !iosQrFailed ? (
+                      <div className="rounded-2xl bg-white p-2.5">
+                        <img
+                          src={iosWarpData.qrDataUrl}
+                          alt="Scan inside iPhone WireGuard App to activate MyVPN"
+                          referrerPolicy="no-referrer"
+                          onError={() => setIosQrFailed(true)}
+                          className="h-36 w-36 sm:h-40 sm:w-40 object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="h-40 w-40 rounded-2xl bg-[#090D16] border border-[#222F48] flex flex-col items-center justify-center p-4 text-center">
+                        <Smartphone className="h-7 w-7 text-[#00D2B4] mb-2" />
+                        <span className="text-xs text-slate-300 font-medium">
+                          Tap Install iPhone Tunnel Below
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-400 mt-2.5 text-center">
+                      Scan QR in free <span className="text-slate-200 font-semibold">WireGuard</span> iOS app or download profile directly on iPhone
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs text-slate-300">
+                    <p className="text-slate-400">
+                      01. <span className="text-slate-200 font-medium">Fastest All-Apps VPN:</span> Install free <span className="text-slate-200">WireGuard</span> from iOS App Store, then scan QR or tap <span className="text-slate-200">Install WARP+ Tunnel</span>.
+                    </p>
+                    <p className="text-slate-400">
+                      02. <span className="text-slate-200 font-medium">Change Country (US / DE / NL):</span> Pick any country in Locations &amp; tap <span className="text-slate-200">Install Country .ovpn</span> (for OpenVPN Connect iOS).
+                    </p>
+                    <p className="text-slate-400">
+                      03. <span className="text-slate-200 font-medium">Zero-App iOS DNS Shield:</span> Tap <span className="text-slate-200">Install iOS Settings Profile</span> → iPhone Settings → VPN &amp; Device Management.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-1">
+                  <a
+                    href={iosWarpConfHref}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
+                  >
+                    <Download className="h-4 w-4 shrink-0" />
+                    <span>Install iPhone WARP+ Tunnel (.conf)</span>
+                  </a>
+
+                  <a
+                    href={iosOvpnHref}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#192236] text-[#00D2B4] text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#202c46] transition-colors whitespace-nowrap"
+                  >
+                    <Globe className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      Install {countryFlag(activeOvpnServer.countryCode)} {activeOvpnServer.country || 'Global'} on iPhone (.ovpn)
                     </span>
+                  </a>
+
+                  <a
+                    href={iosMobileConfigHref}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 hover:border-slate-600 transition-colors whitespace-nowrap"
+                  >
+                    <Shield className="h-3.5 w-3.5 shrink-0" />
+                    <span>Install iOS Settings Profile (.mobileconfig)</span>
+                  </a>
+
+                  <div className="pt-2.5 border-t border-[#222F48] space-y-1.5">
+                    <div className="text-[11.5px] font-semibold text-slate-300">
+                      Direct iOS File Links (Open in iPhone Safari):
+                    </div>
+                    {(
+                      [
+                        {
+                          key: 'ios-warp',
+                          label: 'iOS WARP+ All-Apps (.conf)',
+                          href: '/ios/MyVPN-iOS-WARP.conf',
+                        },
+                        {
+                          key: 'ios-us',
+                          label: 'iOS United States TCP-443 (.ovpn)',
+                          href: '/ios/MyVPN-iOS-US.ovpn',
+                        },
+                        {
+                          key: 'ios-eu',
+                          label: 'iOS Europe TCP-443 (.ovpn)',
+                          href: '/ios/MyVPN-iOS-Europe.ovpn',
+                        },
+                        {
+                          key: 'ios-dns',
+                          label: 'iOS 1.1.1.1 DNS Shield (.mobileconfig)',
+                          href: '/ios/MyVPN-iOS-Shield.mobileconfig',
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-2 py-1 text-xs"
+                      >
+                        <a
+                          href={item.href}
+                          className="text-[#00D2B4] hover:underline truncate font-medium"
+                        >
+                          {item.label}
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyDirectLink(item.key, item.href)}
+                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {copiedLinkKey === item.key ? (
+                            <>
+                              <Check className="h-3 w-3 text-[#00D2B4]" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>Copy Link</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                )}
-                <p className="text-xs text-slate-400 mt-3 text-center font-mono tabular-nums">
-                  {release?.tagName
-                    ? `Published Build: ${release.tagName}${release.apkSizeMb ? ` · ${release.apkSizeMb} MB` : ''}`
-                    : 'Scan QR on Android phone or tap Download below'}
-                </p>
-              </div>
+                </div>
+              </>
+            )}
 
-              <div className="space-y-2.5 text-xs text-slate-300">
-                <div className="font-semibold text-slate-100">What is embedded inside the Mobile APK:</div>
-                <p className="text-slate-400">
-                  01. Instant 10-country server catalog (US, Europe/Germany Hub, France, Romania, Canada, Asia)
-                </p>
-                <p className="text-slate-400">
-                  02. Sub-3s fast connect engine with parallel YouTube verification &amp; background ping cache
-                </p>
-                <p className="text-slate-400">
-                  03. Full mobile-responsive layout across all Android screen sizes with built-in APK updater
-                </p>
-              </div>
-            </div>
+            {/* PANEL 2: GOOGLE CHROME EXTENSION */}
+            {companionMode === 'extension' && (
+              <>
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2
+                        className="text-lg sm:text-xl font-bold text-slate-50 tracking-tight truncate"
+                        style={{ textWrap: 'balance' }}
+                      >
+                        MyVPN Google Chrome Extension
+                      </h2>
+                      <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                        Manifest V3 · {Math.max(extCountryCount, 8)} Countries · Free Personal Setup
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={loadExtensionRelays}
+                      disabled={loadingExtRelays}
+                      aria-label="Refresh extension relays"
+                      className="min-h-[44px] min-w-[44px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${loadingExtRelays ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
 
-            <div className="space-y-3 pt-2">
-              <a
-                href={apkDirectHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
-              >
-                <Download className="h-4 w-4 shrink-0" />
-                <span className="truncate">
-                  Download {release?.apkName || 'MyVPN.apk'}{' '}
-                  {release?.tagName ? `(${release.tagName})` : ''}
-                </span>
-              </a>
+                  <p className="text-sm text-slate-400 leading-relaxed">
+                    Install directly on your personal Google Chrome, Brave, or Edge profile with zero Web Store fee. Includes SOCKS5 Remote-DNS unblocking, WebRTC IP leak shield, and Slow-Net failover.
+                  </p>
 
-              <a
-                href={release?.htmlUrl || 'https://github.com/syedmeesum1/VPN/releases'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 hover:border-slate-600 transition-colors whitespace-nowrap"
-              >
-                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                <span>Open GitHub Mobile APK Releases</span>
-              </a>
-            </div>
+                  <div className="py-3.5 space-y-2.5 border-t border-b border-[#222F48] text-xs">
+                    <div className="font-semibold text-slate-100">
+                      Install on Personal Google Chrome (30 Seconds):
+                    </div>
+                    <p className="text-slate-300">
+                      01. Click <span className="text-slate-100 font-semibold">Download MyVPN-Chrome-Extension.zip</span> below and Extract (Unzip) the folder.
+                    </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-slate-300">
+                        02. Open <code className="text-[#00D2B4] font-mono">chrome://extensions</code> in Chrome.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleCopyChromeExtensionsUrl}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#090D16] border border-[#222F48] text-slate-200 hover:border-[#00D2B4] inline-flex items-center gap-1.5 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {copiedChromeUrl ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#00D2B4]" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>Copy URL</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-slate-300">
+                      03. Turn ON <span className="text-slate-100 font-semibold">Developer mode</span> (top-right toggle).
+                    </p>
+                    <p className="text-slate-300">
+                      04. Click <span className="text-slate-100 font-semibold">Load unpacked</span> and select the extracted <code className="text-slate-100 font-mono">MyVPN-Chrome-Extension</code> folder.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-200">
+                        Live Wire-Verified Browser Relays
+                      </span>
+                      <span className="text-slate-400 font-mono tabular-nums">
+                        {extRelays.length > 0 ? `${extRelays.length} Ready` : 'Auto-Bundled'}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-[#222F48]/70 max-h-[156px] overflow-y-auto pr-1">
+                      {(extRelays.length > 0
+                        ? extRelays.slice(0, 7)
+                        : [
+                            {
+                              id: 'hk',
+                              name: 'Hong Kong — Fast Edge',
+                              countryCode: 'HK',
+                              scheme: 'socks5',
+                              pingMs: 266,
+                            },
+                            {
+                              id: 'us',
+                              name: 'United States — Silicon Valley',
+                              countryCode: 'US',
+                              scheme: 'http',
+                              pingMs: 755,
+                            },
+                            {
+                              id: 'de',
+                              name: 'Germany — Nuremberg Stealth',
+                              countryCode: 'DE',
+                              scheme: 'socks5',
+                              pingMs: 1420,
+                            },
+                            {
+                              id: 'nl',
+                              name: 'Netherlands — Amsterdam Hub',
+                              countryCode: 'NL',
+                              scheme: 'http',
+                              pingMs: 1580,
+                            },
+                          ]
+                      ).map((r) => (
+                        <div
+                          key={r.id}
+                          className="py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="text-slate-200 font-medium truncate">
+                            {countryFlag(r.countryCode)} {r.name}
+                          </span>
+                          <span className="text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0">
+                            {r.scheme.toUpperCase()} · {r.pingMs} ms
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-2">
+                  <a
+                    href={extensionZipHref}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
+                  >
+                    <Download className="h-4 w-4 shrink-0" />
+                    <span>Download MyVPN-Chrome-Extension.zip</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyChromeExtensionsUrl}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 hover:border-slate-600 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedChromeUrl ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#00D2B4] shrink-0" />
+                        <span>Copied chrome://extensions to Clipboard</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5 shrink-0" />
+                        <span>Copy chrome://extensions Address</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {/* PANEL 3: ANDROID APK */}
+            {companionMode === 'apk' && (
+              <>
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Smartphone className="h-5 w-5 text-[#00D2B4] shrink-0" />
+                      <h2
+                        className="text-lg sm:text-xl font-bold text-slate-50 tracking-tight truncate"
+                        style={{ textWrap: 'balance' }}
+                      >
+                        Install MyVPN Android APK
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={loadApkRelease}
+                      disabled={loadingRelease}
+                      aria-label="Refresh APK build status"
+                      className="min-h-[44px] min-w-[44px] rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${loadingRelease ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  <p className="text-sm text-slate-400 leading-relaxed">
+                    Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with sub-3s parallel tunnel connect, embedded US / Europe / Asia servers, Slow-Net MTU 1360 stabilizer, and in-app auto-updater.
+                  </p>
+
+                  <div className="py-4 flex flex-col items-center border-t border-b border-[#222F48]">
+                    {loadingRelease ? (
+                      <div className="h-44 w-44 rounded-2xl bg-[#192236] animate-pulse" />
+                    ) : release?.apkQrDataUrl && !qrFailed ? (
+                      <div className="rounded-2xl bg-white p-3">
+                        <img
+                          src={release.apkQrDataUrl}
+                          alt="Scan with Android phone camera to download MyVPN.apk"
+                          referrerPolicy="no-referrer"
+                          onError={() => setQrFailed(true)}
+                          className="h-40 w-40 sm:h-44 sm:w-44 object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="h-44 w-44 rounded-2xl bg-[#090D16] border border-[#222F48] flex flex-col items-center justify-center p-4 text-center">
+                        <Smartphone className="h-8 w-8 text-[#00D2B4] mb-2" />
+                        <span className="text-xs text-slate-300 font-medium">
+                          Direct Android APK Ready Below
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-400 mt-3 text-center font-mono tabular-nums">
+                      {release?.tagName
+                        ? `Published Build: ${release.tagName}${release.apkSizeMb ? ` · ${release.apkSizeMb} MB` : ''}`
+                        : 'Scan QR on Android phone or tap Download below'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-3 pt-2">
+                  <a
+                    href={apkDirectHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#19e3c6] active:scale-[0.99] transition-all whitespace-nowrap"
+                  >
+                    <Download className="h-4 w-4 shrink-0" />
+                    <span className="truncate">
+                      Download {release?.apkName || 'MyVPN.apk'}{' '}
+                      {release?.tagName ? `(${release.tagName})` : ''}
+                    </span>
+                  </a>
+
+                  <a
+                    href={release?.htmlUrl || 'https://github.com/syedmeesum1/VPN/releases/latest'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#090D16] border border-[#222F48] text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 hover:border-slate-600 transition-colors whitespace-nowrap"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                    <span>Open GitHub Mobile APK Releases</span>
+                  </a>
+
+                  <div className="pt-2 border-t border-[#222F48] flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-400 truncate font-mono">{apkDirectHref}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyDirectLink('android-apk', apkDirectHref)}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#090D16] border border-[#222F48] text-slate-300 hover:text-white inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedLinkKey === 'android-apk' ? (
+                        <>
+                          <Check className="h-3 w-3 text-[#00D2B4]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>Copy APK Link</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
           </section>
         </div>
       </main>
 
-      {/* Fixed Bottom Mobile Tab Bar (Pattern 1 from 10_mobile_touch_apps.md, <15% sticky cap) */}
+      {/* iOS Safari "Add to Home Screen" Guided Sheet (Triggered only on user tap) */}
+      {showIosHomeGuide && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-[#121929] border border-[#222F48] p-6 space-y-4">
+            <h3 className="text-lg font-bold text-slate-50">
+              Install MyVPN on iPhone / iPad Home Screen
+            </h3>
+            <div className="space-y-2.5 text-sm text-slate-300">
+              <p>
+                01. Open this page in <span className="text-slate-100 font-semibold">Safari</span> on your iPhone or iPad.
+              </p>
+              <p>
+                02. Tap the <span className="text-[#00D2B4] font-semibold">Share</span> icon at the bottom of Safari.
+              </p>
+              <p>
+                03. Scroll down and tap <span className="text-slate-100 font-semibold">Add to Home Screen</span> → tap <span className="text-slate-100 font-semibold">Add</span>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowIosHomeGuide(false)}
+              className="w-full min-h-[46px] rounded-xl bg-[#00D2B4] text-[#05221D] text-sm font-bold cursor-pointer"
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Bottom Mobile Tab Bar (<15% sticky cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#121929]/95 backdrop-blur-md border-t border-[#222F48] grid grid-cols-4 items-center"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#121929]/95 backdrop-blur-md border-t border-[#222F48] grid grid-cols-5 items-center"
       >
         {(
           [
             { id: 'connect', label: 'Connect', icon: Shield },
             { id: 'locations', label: 'Locations', icon: Globe },
+            { id: 'ios', label: 'iOS', icon: Smartphone },
+            { id: 'extension', label: 'Chrome', icon: Laptop },
             { id: 'settings', label: 'Settings', icon: Settings },
-            { id: 'apk', label: 'Install APK', icon: Download },
           ] as const
         ).map((tabItem) => {
           const Icon = tabItem.icon;
@@ -794,13 +1380,13 @@ export function App() {
             <button
               key={tabItem.id}
               type="button"
-              onClick={() => setActiveTab(tabItem.id)}
+              onClick={() => handleSelectNav(tabItem.id)}
               className={`min-h-[48px] flex flex-col items-center justify-center transition-colors cursor-pointer ${
                 active ? 'text-[#00D2B4]' : 'text-slate-400'
               }`}
             >
-              <Icon className="h-5 w-5" />
-              <span className="text-[10.5px] font-medium tracking-tight mt-0.5 whitespace-nowrap">
+              <Icon className="h-4 w-4 sm:h-5 sm:w-5" />
+              <span className="text-[10px] font-medium tracking-tight mt-0.5 whitespace-nowrap">
                 {tabItem.label}
               </span>
             </button>

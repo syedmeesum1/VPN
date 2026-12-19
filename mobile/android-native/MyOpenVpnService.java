@@ -191,10 +191,10 @@ public class MyOpenVpnService extends VpnService {
             cfg.setCompressionMode("asym");
             cfg.setGoogleDnsFallback(true);
             cfg.setSynchronousDnsLookup(false);
-            // 10s ceiling costs 0ms on fast links (which finish in ~1-2s) while letting 1-bar 3G / slow Wi-Fi complete TLS
-            cfg.setConnTimeout(10);
-            // Persist-TUN keeps active WhatsApp/Telegram/YouTube sockets alive across brief slow-network packet stalls
-            cfg.setTunPersist(true);
+            // 12s ceiling costs 0ms on fast links (which finish in ~1-2s) while letting 1-bar 3G/4G complete TLS
+            cfg.setConnTimeout(12);
+            // Clean per-attempt TUN lifecycle avoids stale TUN state across rapid multi-server failover
+            cfg.setTunPersist(false);
             cfg.setRetryOnAuthFailed(false);
             if (!cfgText.contains("<cert>")) {
                 cfg.setDisableClientCert(true);
