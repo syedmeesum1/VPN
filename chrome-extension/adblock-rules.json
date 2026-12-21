@@ -54,6 +54,22 @@
   { "id": 53, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||ads.yandex.ru^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
   { "id": 54, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||yandexadexchange.net^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
   { "id": 55, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||ad.mail.ru^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
-  { "id": 56, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||imasdk.googleapis.com^", "resourceTypes": ["script", "xmlhttprequest", "sub_frame", "other"] } }
+  { "id": 56, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||imasdk.googleapis.com^", "resourceTypes": ["script", "xmlhttprequest", "sub_frame", "other"] } },
+  { "id": 57, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||minigame.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "media", "other", "ping"] } },
+  { "id": 58, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||minigame.vip^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "media", "other", "ping"] } },
+  { "id": 59, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||ahagamecenter.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "media", "other", "ping"] } },
+  { "id": 60, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||aha.game^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "media", "other", "ping"] } },
+  { "id": 61, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||palmplaystore.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "media", "other", "ping"] } },
+  { "id": 62, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||xeno.mobi^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 63, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||sparkle0.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "other", "ping"] } },
+  { "id": 64, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||shallspark.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "other", "ping"] } },
+  { "id": 65, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||flat-ads.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 66, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||adsmoloco.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 67, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||adcolony.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 68, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||bidmachine.io^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 69, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||mobvista.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 70, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||byteoversea.com^", "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "other", "ping"] } },
+  { "id": 71, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||medium-while.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "other", "ping"] } },
+  { "id": 72, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||topfreegames.org^", "resourceTypes": ["main_frame", "sub_frame", "script", "image", "xmlhttprequest", "other", "ping"] } }
 ]
 

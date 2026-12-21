@@ -45,6 +45,7 @@ const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v37';
 const ADBLOCK_DEFAULT_MIGRATION_KEY = 'myvpn_adblock_moviebox_v38';
 const STEALTH_BYPASS_AUTO_KEY = 'myvpn_stealth_bypass_v39';
 const MOVIEBOX_UNEXCLUDE_MIGRATION_KEY = 'myvpn_unexclude_moviebox_v40';
+const MOVIEBOX_ONEROOM_FIX_V41_KEY = 'myvpn_moviebox_oneroom_fix_v41';
 const ADSHIELD_CONFIG_MARKER = 'MOVIEBOX_ADSHIELD';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
 
@@ -81,11 +82,15 @@ const MODE_OPTIONS = [
 function isMovieBoxPkg(text) {
   const hay = String(text || '').toLowerCase();
   return (
+    hay.includes('oneroom') ||
+    hay.includes('aoneroom') ||
     hay.includes('moviebox') ||
     hay.includes('movie box') ||
+    hay.includes('movie.box') ||
     hay.includes('mbox') ||
-    hay.includes('aoneroom') ||
     hay.includes('inmoviebox') ||
+    hay.includes('coihub') ||
+    hay.includes('hakunaymatata') ||
     hay.includes('showbox') ||
     hay.includes('febbox') ||
     hay.includes('onstream') ||
@@ -334,14 +339,14 @@ export default function App() {
   const [tab, setTab] = useState('connect');
   const [profiles, setProfiles] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
-  const [connMode, setConnMode] = useState('smart');
+  const [connMode, setConnMode] = useState('adshield');
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [slowNetMode, setSlowNetMode] = useState(true);
   const [dnsMode, setDnsMode] = useState('adblock');
   const dnsModeRef = useRef('adblock');
-  const [substatus, setSubstatus] = useState('Ready • MovieBox AdBlocker ON • YouTube, Telegram & All Sites');
+  const [substatus, setSubstatus] = useState('Ready • MovieBox Zero-Ad Shield ON • Full Speed & No Foreign IP');
 
   const [elapsedMs, setElapsedMs] = useState(0);
   const [rxSpeed, setRxSpeed] = useState(0);
@@ -350,6 +355,7 @@ export default function App() {
   const [totalTx, setTotalTx] = useState(0);
   const [adShieldActive, setAdShieldActive] = useState(false);
   const [blockedAdsCount, setBlockedAdsCount] = useState(0);
+  const [dnsQueriesCount, setDnsQueriesCount] = useState(0);
   const [lastBlockedHost, setLastBlockedHost] = useState('');
 
   // Live service diagnostics (YouTube, Telegram, Web + Exit IP)
@@ -445,9 +451,18 @@ export default function App() {
           dnsModeRef.current = dm;
         }
         const cm = await AsyncStorage.getItem(CONN_MODE_KEY);
-        if (cm === 'adshield' || cm === 'smart' || cm === 'stealth' || cm === 'warp') {
+        const fixedOneroomV41 = await AsyncStorage.getItem(MOVIEBOX_ONEROOM_FIX_V41_KEY);
+        if (!fixedOneroomV41) {
+          // Default to MovieBox Zero-Ad Shield on v1.0.41 upgrade so Quick Connect blocks 100% of MovieBox ads
+          setConnMode('adshield');
+          await AsyncStorage.setItem(CONN_MODE_KEY, 'adshield');
+          setDnsMode('adblock');
+          dnsModeRef.current = 'adblock';
+          await AsyncStorage.setItem(DNS_MODE_KEY, 'adblock');
+        } else if (cm === 'adshield' || cm === 'smart' || cm === 'stealth' || cm === 'warp') {
           setConnMode(cm);
         }
+
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
         let initialExcluded = [];
         if (ex) {
@@ -458,15 +473,25 @@ export default function App() {
           }
         }
 
-        // CRITICAL v1.0.40 Auto-Heal: remove MovieBox from excludedApps!
-        // Excluding MovieBox from VpnService forced Android to send MovieBox ads directly over ISP DNS!
-        const unexcludedV40 = await AsyncStorage.getItem(MOVIEBOX_UNEXCLUDE_MIGRATION_KEY);
-        if (!unexcludedV40) {
-          const cleanedEx = initialExcluded.filter((pkg) => !isMovieBoxPkg(pkg));
-          if (cleanedEx.length !== initialExcluded.length) {
-            initialExcluded = cleanedEx;
-            await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(initialExcluded));
+        // CRITICAL v1.0.41 Auto-Heal: purge com.community.oneroom (COIHUB MovieBox) & any MovieBox variant from excludedApps!
+        let installedList = [];
+        if (VpnModule?.getInstalledApps) {
+          try {
+            installedList = (await VpnModule.getInstalledApps()) || [];
+            setInstalledApps(installedList);
+          } catch {
+            installedList = [];
           }
+        }
+        const movieBoxPkgSet = new Set(
+          installedList
+            .filter((a) => a?.category === 'moviebox' || isMovieBoxPkg(a?.packageName) || isMovieBoxPkg(a?.label))
+            .map((a) => a.packageName)
+        );
+        const cleanedEx = initialExcluded.filter((pkg) => !isMovieBoxPkg(pkg) && !movieBoxPkgSet.has(pkg));
+        if (cleanedEx.length !== initialExcluded.length || !fixedOneroomV41) {
+          initialExcluded = cleanedEx;
+          await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(initialExcluded));
           await AsyncStorage.setItem(MOVIEBOX_UNEXCLUDE_MIGRATION_KEY, '1');
         }
         setExcludedApps(initialExcluded);
@@ -474,23 +499,18 @@ export default function App() {
 
         // Auto-detect ONLY Banking/Payment apps (JazzCash, EasyPaisa, SadaPay, HBL, Meezan) for VPN bypass — NEVER MovieBox!
         const stealthMigrated = await AsyncStorage.getItem(STEALTH_BYPASS_AUTO_KEY);
-        if (!stealthMigrated && VpnModule?.getInstalledApps) {
-          try {
-            const appList = (await VpnModule.getInstalledApps()) || [];
-            setInstalledApps(appList);
-            const detectedBanks = appList
-              .filter((a) => a?.category === 'banking' && a?.packageName && !isMovieBoxPkg(a.packageName))
-              .map((a) => a.packageName);
-            if (detectedBanks.length > 0) {
-              const mergedEx = Array.from(new Set([...initialExcluded, ...detectedBanks]));
-              setExcludedApps(mergedEx);
-              excludedAppsRef.current = mergedEx;
-              await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(mergedEx));
-            }
-            await AsyncStorage.setItem(STEALTH_BYPASS_AUTO_KEY, '1');
-          } catch {
-            // ignore auto-scan failure
+        if (!stealthMigrated && installedList.length > 0) {
+          const detectedBanks = installedList
+            .filter((a) => a?.category === 'banking' && a?.packageName && !isMovieBoxPkg(a.packageName) && !movieBoxPkgSet.has(a.packageName))
+            .map((a) => a.packageName);
+          if (detectedBanks.length > 0) {
+            const mergedEx = Array.from(new Set([...initialExcluded, ...detectedBanks]));
+            initialExcluded = mergedEx;
+            setExcludedApps(mergedEx);
+            excludedAppsRef.current = mergedEx;
+            await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(mergedEx));
           }
+          await AsyncStorage.setItem(STEALTH_BYPASS_AUTO_KEY, '1');
         }
 
         refreshPrivateDnsStatus();
@@ -510,6 +530,7 @@ export default function App() {
                 startupShield = true;
                 setAdShieldActive(true);
                 setBlockedAdsCount(Math.floor(initStats.blockedAds || 0));
+                setDnsQueriesCount(Math.floor(initStats.dnsQueries || 0));
                 setLastBlockedHost(initStats.lastBlockedDomain || '');
                 setSubstatus('MovieBox Zero-Ad Shield Active • Full Speed • No Foreign IP');
               } else {
@@ -517,6 +538,22 @@ export default function App() {
               }
             } catch {
               setSubstatus('Protected • Active across YouTube, Social & all apps');
+            }
+          }
+        }
+
+        // If upgrading to v1.0.41 while an older v1.0.40 session (which had com.community.oneroom excluded or WARP+)
+        // is already UP, hot-reload into the upgraded Dual-Stack MovieBoxShieldService immediately!
+        if (!fixedOneroomV41) {
+          await AsyncStorage.setItem(MOVIEBOX_ONEROOM_FIX_V41_KEY, '1');
+          if (isUp && VpnModule) {
+            try {
+              await VpnModule.connect(ADSHIELD_CONFIG_MARKER, initialExcluded);
+              startupShield = true;
+              setAdShieldActive(true);
+              setSubstatus('MovieBox Zero-Ad Shield v2 Active • MiniGame & Pre-Roll Ads Blocked');
+            } catch {
+              // ignore if permission prompt needed
             }
           }
         }
@@ -741,6 +778,9 @@ export default function App() {
         if (typeof s?.blockedAds === 'number') {
           setBlockedAdsCount(Math.floor(s.blockedAds));
         }
+        if (typeof s?.dnsQueries === 'number') {
+          setDnsQueriesCount(Math.floor(s.dnsQueries));
+        }
         if (typeof s?.lastBlockedDomain === 'string' && s.lastBlockedDomain) {
           setLastBlockedHost(s.lastBlockedDomain);
         }
@@ -809,7 +849,6 @@ export default function App() {
       dnsModeRef.current = 'adblock';
       await AsyncStorage.setItem(DNS_MODE_KEY, 'adblock');
     }
-    // Ensure MovieBox is never in excludedApps
     const cleaned = (excludedAppsRef.current || excludedApps).filter((p) => !isMovieBoxPkg(p));
     if (cleaned.length !== (excludedAppsRef.current || excludedApps).length) {
       setExcludedApps(cleaned);
@@ -817,6 +856,24 @@ export default function App() {
       await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(cleaned));
     }
     await connectWithEngine(null, 'adshield', 'adblock', cleaned);
+  }
+
+  function promptCleanMovieBoxCache() {
+    Alert.alert(
+      'Clean MovieBox Pre-Cached Video Ads',
+      'MovieBox purane downloaded video ads (27s game ads & MiniGame banners) phone ke cache me save rakhta hai.\n\n1. "Open MovieBox Info" dabayein.\n2. Pehle "Force Stop" par tap karein.\n3. Phir "Storage & Cache" → "Clear Cache" par tap karein (Clear Data nahi karna).\n4. Ab MovieBox open karein — 0% ads ayenge!',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Open MovieBox Info',
+          onPress: () => {
+            if (VpnModule?.openMovieBoxAppInfo) {
+              VpnModule.openMovieBoxAppInfo('com.community.oneroom');
+            }
+          },
+        },
+      ]
+    );
   }
 
   async function toggleAdBlocker(forceEnabled = null) {
@@ -2176,12 +2233,14 @@ export default function App() {
               <View style={styles.rowBetween}>
                 <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
                   <Text style={styles.serverName} numberOfLines={1}>
-                    🎬 MovieBox Zero-Ad Shield
+                    🎬 MovieBox Zero-Ad Shield v2
                   </Text>
                   <Text style={styles.serverMeta} numberOfLines={2}>
                     {connected && adShieldActive
-                      ? `LIVE • ${blockedAdsCount} Ads Blocked${lastBlockedHost ? ` (${lastBlockedHost})` : ' • Full Speed, No Foreign IP'}`
-                      : 'Blocks MovieBox own ad servers (ads.aoneroom, Hisavana, Eagllwin & AdMob)'}
+                      ? `LIVE • ${blockedAdsCount} Ads Blocked • ${dnsQueriesCount} DNS Filtered${lastBlockedHost ? ` (${lastBlockedHost})` : ''}`
+                      : connected && !adShieldActive
+                        ? '⚠️ Standard VPN active — tap "Switch to AdFree" below to block MovieBox video & MiniGame ads!'
+                        : 'Blocks MovieBox video pre-roll ads, MiniGame, Hisavana, Eagllwin & Alibaba HTTPDNS'}
                   </Text>
                 </View>
                 <Switch
@@ -2205,21 +2264,44 @@ export default function App() {
                   gap: 8,
                 }}
               >
-                <Text style={{ color: COLORS.muted, fontSize: 10.5, flex: 1 }} numberOfLines={2}>
-                  {connected && adShieldActive
-                    ? 'Tip: Clear MovieBox app cache once if an old cached banner still shows.'
-                    : 'Best for MovieBox: 100% ads blocked + full Wi-Fi/4G speed + zero VPN IP detection'}
-                </Text>
+                {Platform.OS === 'android' && (
+                  <TouchableOpacity
+                    onPress={promptCleanMovieBoxCache}
+                    style={[
+                      styles.changeBtn,
+                      {
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        minHeight: 34,
+                        justifyContent: 'center',
+                      },
+                    ]}
+                    activeOpacity={0.82}
+                  >
+                    <Text style={styles.changeBtnText} numberOfLines={1}>
+                      🧹 Clear Ad Cache
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
                 <TouchableOpacity
                   disabled={busy || (connected && adShieldActive)}
                   onPress={activateMovieBoxZeroAdMode}
                   style={[
                     styles.btnPrimarySm,
                     {
+                      flex: 1,
+                      alignItems: 'center',
+                      justifyContent: 'center',
                       paddingHorizontal: 10,
                       paddingVertical: 7,
                       minHeight: 34,
-                      backgroundColor: connected && adShieldActive ? 'rgba(52,211,153,0.18)' : COLORS.accent,
+                      backgroundColor:
+                        connected && adShieldActive
+                          ? 'rgba(52,211,153,0.18)'
+                          : connected && !adShieldActive
+                            ? COLORS.amber
+                            : COLORS.accent,
                       borderWidth: connected && adShieldActive ? 1 : 0,
                       borderColor: COLORS.green,
                     },
@@ -2234,8 +2316,10 @@ export default function App() {
                     numberOfLines={1}
                   >
                     {connected && adShieldActive
-                      ? `✓ Active (${blockedAdsCount})`
-                      : '🎬 Start AdFree'}
+                      ? `✓ AdFree ON (${blockedAdsCount} Blocked)`
+                      : connected && !adShieldActive
+                        ? '⚡ Switch to 🎬 AdFree'
+                        : '🎬 Start AdFree'}
                   </Text>
                 </TouchableOpacity>
               </View>

@@ -363,7 +363,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
     private static String classifyVpnSensitiveApp(String pkg, String label) {
         String hay = ((pkg != null ? pkg : "") + " " + (label != null ? label : "")).toLowerCase();
-        if (hay.contains("moviebox") || hay.contains("movie box") || hay.contains("mbox")
+        if (hay.contains("oneroom") || hay.contains("aoneroom") || hay.contains("moviebox")
+                || hay.contains("movie box") || hay.contains("mbox") || hay.contains("inmoviebox")
+                || hay.contains("coihub") || hay.contains("hakunaymatata")
                 || hay.contains("showbox") || hay.contains("febbox") || hay.contains("onstream")
                 || hay.contains("hdobox") || hay.contains("hdo box") || hay.contains("pikashow")
                 || hay.contains("loklok") || hay.contains("castle")) {
@@ -379,6 +381,79 @@ public class VpnModule extends ReactContextBaseJavaModule {
             return "banking";
         }
         return "other";
+    }
+
+    @ReactMethod
+    public void openMovieBoxAppInfo(String preferredPkg, Promise promise) {
+        try {
+            ReactApplicationContext ctx = getReactApplicationContext();
+            PackageManager pm = ctx.getPackageManager();
+            String targetPkg = null;
+
+            if (preferredPkg != null && !preferredPkg.trim().isEmpty()) {
+                try {
+                    pm.getApplicationInfo(preferredPkg.trim(), 0);
+                    targetPkg = preferredPkg.trim();
+                } catch (Exception ignored) {}
+            }
+
+            if (targetPkg == null) {
+                String[] knownCandidates = new String[]{
+                    "com.community.oneroom",
+                    "com.community.mbox.in",
+                    "com.mundo.oneroom",
+                    "com.transsnet.oneroom",
+                    "com.aoneroom.moviebox"
+                };
+                for (String cand : knownCandidates) {
+                    try {
+                        pm.getApplicationInfo(cand, 0);
+                        targetPkg = cand;
+                        break;
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            if (targetPkg == null) {
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> infos = pm.queryIntentActivities(mainIntent, 0);
+                for (ResolveInfo ri : infos) {
+                    String pkg = ri.activityInfo != null ? ri.activityInfo.packageName : null;
+                    if (pkg != null && MovieBoxShieldService.isMovieBoxApp(ctx, pkg)) {
+                        targetPkg = pkg;
+                        break;
+                    }
+                }
+            }
+
+            if (targetPkg != null) {
+                Intent intent = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + targetPkg)
+                );
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                WritableMap out = Arguments.createMap();
+                out.putBoolean("opened", true);
+                out.putString("packageName", targetPkg);
+                promise.resolve(out);
+                return;
+            }
+
+            Intent fallback = new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(fallback);
+            WritableMap out = Arguments.createMap();
+            out.putBoolean("opened", true);
+            out.putString("packageName", "");
+            promise.resolve(out);
+        } catch (Exception e) {
+            WritableMap out = Arguments.createMap();
+            out.putBoolean("opened", false);
+            out.putString("packageName", "");
+            promise.resolve(out);
+        }
     }
 
     @ReactMethod
@@ -468,6 +543,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
         Context appCtx = getReactApplicationContext().getApplicationContext();
         try {
             map.putDouble("blockedAds", (double) MovieBoxShieldService.getBlockedCount());
+            map.putDouble("dnsQueries", (double) MovieBoxShieldService.getDnsQueriesCount());
             map.putString("lastBlockedDomain", MovieBoxShieldService.getLastBlockedDomain());
             map.putBoolean("adShieldActive", MovieBoxShieldService.isRunning());
             if (adShieldMode || MovieBoxShieldService.isRunning()) {
@@ -495,6 +571,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
             map.putDouble("rx", 0);
             map.putDouble("tx", 0);
             map.putDouble("blockedAds", (double) MovieBoxShieldService.getBlockedCount());
+            map.putDouble("dnsQueries", (double) MovieBoxShieldService.getDnsQueriesCount());
             map.putString("lastBlockedDomain", MovieBoxShieldService.getLastBlockedDomain());
             map.putBoolean("adShieldActive", MovieBoxShieldService.isRunning());
         }
@@ -1471,6 +1548,8 @@ public class VpnModule extends ReactContextBaseJavaModule {
             if (raw == null) continue;
             String pkg = raw.trim();
             if (pkg.isEmpty() || pkg.equals(selfPkg) || !seen.add(pkg)) continue;
+            // CRITICAL: Never allow com.community.oneroom / MovieBox to remain in excludedApps!
+            if (MovieBoxShieldService.isMovieBoxApp(ctx, pkg)) continue;
             try {
                 pm.getApplicationInfo(pkg, 0);
                 valid.add(pkg);

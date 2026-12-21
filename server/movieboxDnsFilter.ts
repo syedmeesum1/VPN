@@ -1,22 +1,34 @@
 const MOVIEBOX_CONTENT_ALLOWLIST = new Set([
   'hola-api.aoneroom.com',
-  'api.inmoviebox.com',
-  'www.inmoviebox.com',
-  'inmoviebox.com',
+  'api.aoneroom.com',
+  'api2.aoneroom.com',
+  'api6.aoneroom.com',
+  'h5-api.aoneroom.com',
   'h5.aoneroom.com',
   'h5-static.aoneroom.com',
   'pbcdn.aoneroom.com',
   'pbcdnw.aoneroom.com',
+  'pacdn.aoneroom.com',
+  'macdn.aoneroom.com',
+  'acdn.aoneroom.com',
   'cdn.aoneroom.com',
   'static.aoneroom.com',
   'img.aoneroom.com',
   'pic.aoneroom.com',
   'sub.aoneroom.com',
-  'api.aoneroom.com',
+  'api.inmoviebox.com',
+  'www.inmoviebox.com',
+  'inmoviebox.com',
+  'h5.inmoviebox.com',
+  'fecdn.trasre.com',
   'moviebox.ng',
   'www.moviebox.ng',
   'moviebox.ph',
   'www.moviebox.ph',
+  'moviebox.ac',
+  'www.moviebox.ac',
+  'moviebox.id',
+  'moviebox.co',
   'hakunaymatata.com',
   'www.hakunaymatata.com',
 ]);
@@ -25,10 +37,28 @@ const EXACT_AD_HOSTS = new Set([
   'ads.aoneroom.com',
   'ad.aoneroom.com',
   'adx.aoneroom.com',
+  'adapi.aoneroom.com',
   'ad-api.aoneroom.com',
   'ads-api.aoneroom.com',
   'adservice.aoneroom.com',
+  'adv.aoneroom.com',
   'ssp.aoneroom.com',
+  'dsp.aoneroom.com',
+  'rtb.aoneroom.com',
+  'vast.aoneroom.com',
+  'vad.aoneroom.com',
+  'v-ad.aoneroom.com',
+  'video-ad.aoneroom.com',
+  'media-ad.aoneroom.com',
+  'ad-cdn.aoneroom.com',
+  'ads-cdn.aoneroom.com',
+  'res-ad.aoneroom.com',
+  'oss-ad.aoneroom.com',
+  'hola-ad.aoneroom.com',
+  'h5-ad.aoneroom.com',
+  'minigame.aoneroom.com',
+  'game.aoneroom.com',
+  'games.aoneroom.com',
   'log-ad.aoneroom.com',
   'track-ad.aoneroom.com',
   'ads.inmoviebox.com',
@@ -38,23 +68,68 @@ const EXACT_AD_HOSTS = new Set([
   'ad.moviebox.ng',
   'ads.moviebox.ph',
   'ad.moviebox.ph',
+  'ads.moviebox.ac',
+  'ad.moviebox.ac',
+  'ads.coihub.com',
+  'httpdns-api.aliyuncs.com',
+  'httpdns-sc.aliyuncs.com',
+  'httpdns.aliyuncs.com',
+  'resolvers-cn.httpdns.aliyuncs.com',
+  'dns.alidns.com',
   'adservice.google.com',
   'imasdk.googleapis.com',
   'fundingchoicesmessages.google.com',
+  'www.googletagmanager.com',
+  'googletagmanager.com',
+  'www.googleagmanger.com',
+  'googleagmanger.com',
+  'firebaselogging.googleapis.com',
   'an.facebook.com',
   'ad.bigo.sg',
   'ad.zijieapi.com',
   'open.e.kuaishou.com',
+  'e.kuaishou.com',
+  'gdfp.gifshow.com',
   'ads.yandex.ru',
   'an.yandex.ru',
   'ad.mail.ru',
-  'ad.palmplaystore.com',
+  'mytrk.mail.ru',
+  'target.my.com',
+  'ad.transsion.com',
+  'ads.transsion.com',
+  'gamecenter.transsion.com',
 ]);
 
 const BLOCKED_AD_SUFFIXES = [
   'hisavana.com',
   'eagllwin.com',
   'shalltry.com',
+  'xeno.mobi',
+  'sparkle0.com',
+  'shallspark.com',
+  'minigame.com',
+  'minigame.vip',
+  'minigame.org',
+  'ahagamecenter.com',
+  'aha.game',
+  'palmplaystore.com',
+  'palmplay.com',
+  'hippoplay.com',
+  'topfreegames.org',
+  'medium-while.com',
+  'flat-ads.com',
+  'moloco.com',
+  'adsmoloco.com',
+  'adcolony.com',
+  'bidmachine.io',
+  'pubnative.net',
+  'smaato.net',
+  'tapjoy.com',
+  'tapjoyads.com',
+  'digitalturbine.com',
+  'dtscout.com',
+  'inner-active.mobi',
+  'fyber.com',
   'bigoads.com',
   'bigoads.net',
   'bigoads.live',
@@ -68,14 +143,26 @@ const BLOCKED_AD_SUFFIXES = [
   'rayjump.com',
   'mintegral.com',
   'mindworks-creative.com',
+  'mobvista.com',
+  'mtgglobals.com',
+  'yeahmobi.com',
+  'cloudmobi.net',
+  'algorix.co',
   'pangle.io',
   'pangleglobal.com',
   'pangolin-sdk-toutiao.com',
   'pangolin-sdk-toutiao-b.com',
   'pangolin-sdk-toutiao1.com',
+  'pglstatp-toutiao.com',
+  'byteoversea.com',
+  'ibytedtos.com',
+  'isnssdk.com',
+  'sgsnssdk.com',
+  'kwai.net',
   'applovin.com',
   'applvn.com',
   'unityads.unity3d.com',
+  'unityads.co.uk',
   'supersonicads.com',
   'ironsrc.com',
   'ironsrc.mobi',
@@ -92,9 +179,14 @@ const BLOCKED_AD_SUFFIXES = [
   'inmobicdn.net',
   'startappservice.com',
   'startappexchange.com',
-  'inner-active.mobi',
-  'fyber.com',
   'yandexadexchange.net',
+  'adjust.com',
+  'appsflyer.com',
+  'umeng.com',
+  'umengcloud.com',
+  'sensorsdata.cn',
+  'shuzilm.cn',
+  'reyun.com',
   'popads.net',
   'popcash.net',
   'exoclick.com',
@@ -132,7 +224,10 @@ export function isMovieBoxAdDomain(rawDomain: string): boolean {
     MOVIEBOX_CONTENT_ALLOWLIST.has(d) ||
     d.endsWith('.tranplanet.com') ||
     d.endsWith('.enacdn.net') ||
+    d.endsWith('.trasre.com') ||
     d.startsWith('pbcdn') ||
+    d.startsWith('pacdn.') ||
+    d.startsWith('macdn.') ||
     d.startsWith('hola-api.')
   ) {
     return false;
@@ -144,14 +239,28 @@ export function isMovieBoxAdDomain(rawDomain: string): boolean {
     (d.endsWith('.aoneroom.com') ||
       d.endsWith('.inmoviebox.com') ||
       d.endsWith('.moviebox.ng') ||
-      d.endsWith('.moviebox.ph')) &&
+      d.endsWith('.moviebox.ph') ||
+      d.endsWith('.moviebox.ac') ||
+      d.endsWith('.coihub.com')) &&
     (d.startsWith('ads.') ||
       d.startsWith('ad.') ||
       d.startsWith('adx.') ||
+      d.startsWith('adapi.') ||
+      d.startsWith('adv.') ||
       d.startsWith('ad-') ||
       d.startsWith('ads-') ||
       d.startsWith('ssp.') ||
+      d.startsWith('dsp.') ||
+      d.startsWith('rtb.') ||
+      d.startsWith('vast.') ||
+      d.startsWith('vad.') ||
+      d.startsWith('v-ad.') ||
+      d.startsWith('video-ad.') ||
+      d.startsWith('minigame.') ||
+      d.startsWith('game.') ||
+      d.startsWith('games.') ||
       d.includes('.ads.') ||
+      d.includes('-ad.') ||
       d.includes('adservice'))
   ) {
     return true;

@@ -422,9 +422,11 @@ public class MyOpenVpnService extends VpnService {
                     } catch (Exception ignored) {}
                 }
 
+                Context appCtx = getApplicationContext();
                 String selfPkg = getPackageName();
                 for (String pkg : excludedApps) {
-                    if (pkg != null && !pkg.trim().isEmpty() && !pkg.trim().equals(selfPkg)) {
+                    if (pkg != null && !pkg.trim().isEmpty() && !pkg.trim().equals(selfPkg)
+                            && !MovieBoxShieldService.isMovieBoxApp(appCtx, pkg.trim())) {
                         try {
                             builder.addDisallowedApplication(pkg.trim());
                         } catch (Exception ignored) {}

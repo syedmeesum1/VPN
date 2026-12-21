@@ -2,6 +2,8 @@ package com.example.myvpn;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -18,9 +20,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -32,23 +32,25 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * On-Device MovieBox & In-App Zero-Ad Shield (Local Packet-Level DNS Sinkhole + Ad-IP Firewall).
+ * On-Device MovieBox & In-App Zero-Ad Shield v2 (Dual-Stack IPv4/IPv6 DNS Sinkhole + Hardcoded DNS
+ * & Alibaba HTTPDNS Interceptor + Dedicated Ad-IP Firewall).
  *
- * Why public AdGuard DNS (94.140.14.14) alone is not enough for MovieBox:
- *  - MovieBox serves ads from proprietary first-party & Transsion SDK domains that public DNS
- *    resolvers do not block: ads.aoneroom.com, *.hisavana.com, *.eagllwin.com, *.shalltry.com,
- *    *.bigoads.com, *.bigossp.com, *.anythinktech.com, *.tradplusad.com, ads.yandex.ru, etc.
- *
- * How MovieBoxShieldService eliminates 100% of MovieBox ads without changing the user's IP:
- *  1. Routes ONLY the virtual on-device DNS IP (10.215.173.2/32) + dedicated MovieBox ad-server
- *     IPs into a lightweight local TUN interface (no 0.0.0.0/0 route).
- *  2. MovieBox video CDNs (pbcdn.aoneroom.com, tranplanet.com, enacdn.net) and APIs
- *     (hola-api.aoneroom.com, api.inmoviebox.com) go directly over Wi-Fi / 4G at 100% native
- *     speed with the user's real residential IP (0% foreign VPN/proxy IP detection!).
- *  3. Intercepts every DNS query in <0.2ms: returns 0.0.0.0 / :: for MovieBox proprietary ad
- *     hosts + 75+ mobile ad SDKs, and forwards clean queries via protected UDP/DoH to AdGuard DNS.
- *  4. Immediately replies with RFC 793 TCP RST,ACK to TCP port 853 (instant Android DoT fallback)
- *     and to blackholed MovieBox ad server IPs (0ms ad skip, zero loading spinner).
+ * Fixes all 4 real-world bypasses used by MovieBox (com.community.oneroom):
+ *  1. Package & Label Protection: Never allows com.community.oneroom / MovieBox to be excluded via
+ *     addDisallowedApplication even if legacy settings saved com.community.oneroom in excludedApps.
+ *  2. Dual-Stack IPv4 + IPv6 DNS Sinkhole: Claims both 10.215.173.2/32 and fd00:ad53::2/128 so
+ *     Dual-Stack Wi-Fi / 4G routers cannot leak AAAA/A DNS queries over IPv6.
+ *  3. Hardcoded DNS & Alibaba HTTPDNS Interception: Routes hardcoded public DNS IPs (8.8.8.8,
+ *     8.8.4.4, 1.1.1.1, 1.0.0.1, 223.5.5.5, 223.6.6.6, 119.29.29.29 + IPv6 DNS) and Alibaba
+ *     HTTPDNS (203.107.1.0/24, 106.11.232.13/32) into the local TUN. UDP/53 to ANY routed DNS IP
+ *     is filtered & answered seamlessly; TCP 853/443/80 to DNS/HTTPDNS VIPs gets instant TCP RST
+ *     so WebView/Cronet/Transsion/Alibaba SDKs fall back immediately to filtered UDP/53.
+ *  4. Full MovieBox + MiniGame + Pre-Roll Video Ad Blocklist: Blocks ads.aoneroom.com, hisavana.com,
+ *     eagllwin.com, shalltry.com, xeno.mobi, sparkle0.com, shallspark.com, minigame.com,
+ *     minigame.vip, ahagamecenter.com, aha.game, palmplaystore.com, flat-ads.com, adsmoloco.com,
+ *     adcolony.com, bidmachine.io, kuaishou/kwai, pangle/byteoversea, mintegral/mobvista, bigoads,
+ *     applovin, unityads, ironsource, etc. while leaving all MovieBox video/poster CDNs at 100%
+ *     direct Wi-Fi/4G speed with the user's real residential IP (0% VPN detection).
  */
 public class MovieBoxShieldService extends VpnService {
     public static final String ACTION_CONNECT = "com.example.myvpn.ADSHIELD_CONNECT";
@@ -56,13 +58,38 @@ public class MovieBoxShieldService extends VpnService {
     public static final String EXTRA_EXCLUDED_APPS = "excluded_apps";
     public static final String CONFIG_MARKER = "MOVIEBOX_ADSHIELD";
 
-    private static final String VIRTUAL_TUN_IP = "10.215.173.1";
-    private static final String VIRTUAL_DNS_IP = "10.215.173.2";
-    private static final byte[] VIRTUAL_DNS_BYTES = new byte[]{10, (byte) 215, (byte) 173, 2};
+    private static final String VIRTUAL_TUN_IPV4 = "10.215.173.1";
+    private static final String VIRTUAL_DNS_IPV4 = "10.215.173.2";
+    private static final String VIRTUAL_TUN_IPV6 = "fd00:ad53::1";
+    private static final String VIRTUAL_DNS_IPV6 = "fd00:ad53::2";
 
     private static final String UPSTREAM_ADGUARD_1 = "94.140.14.14";
     private static final String UPSTREAM_ADGUARD_2 = "94.140.15.15";
     private static final String UPSTREAM_DOH_URL = "https://94.140.14.14/dns-query";
+
+    // Hardcoded IPv4 DNS resolvers queried directly by Chromium WebView, Cronet & Alibaba/Transsion SDKs
+    // (Note: 94.140.14.14 / 94.140.15.15 are intentionally NOT routed here as they are our protected upstreams)
+    private static final String[] INTERCEPTED_PUBLIC_DNS_V4 = new String[]{
+        VIRTUAL_DNS_IPV4,
+        "8.8.8.8",
+        "8.8.4.4",
+        "1.1.1.1",
+        "1.0.0.1",
+        "223.5.5.5",
+        "223.6.6.6",
+        "119.29.29.29",
+        "182.254.116.116"
+    };
+
+    private static final String[] INTERCEPTED_PUBLIC_DNS_V6 = new String[]{
+        VIRTUAL_DNS_IPV6,
+        "2001:4860:4860::8888",
+        "2001:4860:4860::8844",
+        "2606:4700:4700::1111",
+        "2606:4700:4700::1001",
+        "2400:3200::1",
+        "2400:3200:baba::1"
+    };
 
     private static volatile boolean running = false;
     private static volatile long sessionGeneration = 0L;
@@ -71,50 +98,78 @@ public class MovieBoxShieldService extends VpnService {
     private static volatile ExecutorService dnsPool = null;
 
     private static final AtomicLong blockedAdsCount = new AtomicLong(0L);
+    private static final AtomicLong dnsQueriesCount = new AtomicLong(0L);
     private static final AtomicLong rxBytesTotal = new AtomicLong(0L);
     private static final AtomicLong txBytesTotal = new AtomicLong(0L);
     private static volatile String lastBlockedDomain = "";
 
-    // Explicit allowlist for MovieBox video streams, movie catalog APIs, subtitles & posters
     private static final Set<String> MOVIEBOX_CONTENT_ALLOWLIST;
-    // Exact ad hostnames to block (where sibling subdomains on the same root must stay allowed)
     private static final Set<String> EXACT_AD_HOSTS;
-    // Wildcard root suffixes (blocks domain.com AND *.domain.com)
     private static final String[] BLOCKED_AD_SUFFIXES;
 
     static {
         Set<String> allow = new HashSet<>();
         allow.add("hola-api.aoneroom.com");
-        allow.add("api.inmoviebox.com");
-        allow.add("www.inmoviebox.com");
-        allow.add("inmoviebox.com");
+        allow.add("api.aoneroom.com");
+        allow.add("api2.aoneroom.com");
+        allow.add("api6.aoneroom.com");
+        allow.add("h5-api.aoneroom.com");
         allow.add("h5.aoneroom.com");
         allow.add("h5-static.aoneroom.com");
         allow.add("pbcdn.aoneroom.com");
         allow.add("pbcdnw.aoneroom.com");
+        allow.add("pacdn.aoneroom.com");
+        allow.add("macdn.aoneroom.com");
+        allow.add("acdn.aoneroom.com");
         allow.add("cdn.aoneroom.com");
         allow.add("static.aoneroom.com");
         allow.add("img.aoneroom.com");
         allow.add("pic.aoneroom.com");
         allow.add("sub.aoneroom.com");
-        allow.add("api.aoneroom.com");
+        allow.add("api.inmoviebox.com");
+        allow.add("www.inmoviebox.com");
+        allow.add("inmoviebox.com");
+        allow.add("h5.inmoviebox.com");
+        allow.add("fecdn.trasre.com");
         allow.add("moviebox.ng");
         allow.add("www.moviebox.ng");
         allow.add("moviebox.ph");
         allow.add("www.moviebox.ph");
+        allow.add("moviebox.ac");
+        allow.add("www.moviebox.ac");
+        allow.add("moviebox.id");
+        allow.add("moviebox.co");
         allow.add("hakunaymatata.com");
         allow.add("www.hakunaymatata.com");
         MOVIEBOX_CONTENT_ALLOWLIST = Collections.unmodifiableSet(allow);
 
         Set<String> exact = new HashSet<>();
-        // MovieBox / Aoneroom first-party ad endpoints
+        // MovieBox / Aoneroom / Coihub first-party ad endpoints
         exact.add("ads.aoneroom.com");
         exact.add("ad.aoneroom.com");
         exact.add("adx.aoneroom.com");
+        exact.add("adapi.aoneroom.com");
         exact.add("ad-api.aoneroom.com");
         exact.add("ads-api.aoneroom.com");
         exact.add("adservice.aoneroom.com");
+        exact.add("adv.aoneroom.com");
         exact.add("ssp.aoneroom.com");
+        exact.add("dsp.aoneroom.com");
+        exact.add("rtb.aoneroom.com");
+        exact.add("vast.aoneroom.com");
+        exact.add("vad.aoneroom.com");
+        exact.add("v-ad.aoneroom.com");
+        exact.add("video-ad.aoneroom.com");
+        exact.add("media-ad.aoneroom.com");
+        exact.add("ad-cdn.aoneroom.com");
+        exact.add("ads-cdn.aoneroom.com");
+        exact.add("res-ad.aoneroom.com");
+        exact.add("oss-ad.aoneroom.com");
+        exact.add("hola-ad.aoneroom.com");
+        exact.add("h5-ad.aoneroom.com");
+        exact.add("minigame.aoneroom.com");
+        exact.add("game.aoneroom.com");
+        exact.add("games.aoneroom.com");
         exact.add("log-ad.aoneroom.com");
         exact.add("track-ad.aoneroom.com");
         exact.add("ads.inmoviebox.com");
@@ -124,25 +179,72 @@ public class MovieBoxShieldService extends VpnService {
         exact.add("ad.moviebox.ng");
         exact.add("ads.moviebox.ph");
         exact.add("ad.moviebox.ph");
-        // Specific ad subdomains on shared roots
+        exact.add("ads.moviebox.ac");
+        exact.add("ad.moviebox.ac");
+        exact.add("ads.coihub.com");
+        // Specific ad & HTTPDNS subdomains on shared roots
+        exact.add("httpdns-api.aliyuncs.com");
+        exact.add("httpdns-sc.aliyuncs.com");
+        exact.add("httpdns.aliyuncs.com");
+        exact.add("resolvers-cn.httpdns.aliyuncs.com");
+        exact.add("dns.alidns.com");
         exact.add("adservice.google.com");
         exact.add("imasdk.googleapis.com");
         exact.add("fundingchoicesmessages.google.com");
+        exact.add("www.googletagmanager.com");
+        exact.add("googletagmanager.com");
+        exact.add("www.googleagmanger.com");
+        exact.add("googleagmanger.com");
+        exact.add("firebaselogging.googleapis.com");
         exact.add("an.facebook.com");
         exact.add("ad.bigo.sg");
         exact.add("ad.zijieapi.com");
         exact.add("open.e.kuaishou.com");
+        exact.add("e.kuaishou.com");
+        exact.add("gdfp.gifshow.com");
         exact.add("ads.yandex.ru");
         exact.add("an.yandex.ru");
         exact.add("ad.mail.ru");
-        exact.add("ad.palmplaystore.com");
+        exact.add("mytrk.mail.ru");
+        exact.add("target.my.com");
+        exact.add("ad.transsion.com");
+        exact.add("ads.transsion.com");
+        exact.add("gamecenter.transsion.com");
         EXACT_AD_HOSTS = Collections.unmodifiableSet(exact);
 
         BLOCKED_AD_SUFFIXES = new String[]{
-            // Transsion & MovieBox proprietary ad SDKs (Hisavana, Eagllwin, Shalltry)
+            // Transsion & MovieBox proprietary ad SDKs (Hisavana, Eagllwin, Shalltry, Xeno, Sparkle)
             "hisavana.com",
             "eagllwin.com",
             "shalltry.com",
+            "xeno.mobi",
+            "sparkle0.com",
+            "shallspark.com",
+            // MiniGame / Playable H5 Game Ad Banners (seen directly in MovieBox below movie resources!)
+            "minigame.com",
+            "minigame.vip",
+            "minigame.org",
+            "ahagamecenter.com",
+            "aha.game",
+            "palmplaystore.com",
+            "palmplay.com",
+            "hippoplay.com",
+            "topfreegames.org",
+            "medium-while.com",
+            // Flat-Ads, Moloco, AdColony, BidMachine, PubNative, Smaato, Tapjoy, DigitalTurbine (Pre-roll video & playable ads)
+            "flat-ads.com",
+            "moloco.com",
+            "adsmoloco.com",
+            "adcolony.com",
+            "bidmachine.io",
+            "pubnative.net",
+            "smaato.net",
+            "tapjoy.com",
+            "tapjoyads.com",
+            "digitalturbine.com",
+            "dtscout.com",
+            "inner-active.mobi",
+            "fyber.com",
             // Bigo Ads SDK
             "bigoads.com",
             "bigoads.net",
@@ -155,21 +257,33 @@ public class MovieBoxShieldService extends VpnService {
             "anythinktech.com",
             "tradplusad.com",
             "tpbid.com",
-            // Mintegral / Rayjump
+            // Mintegral / Mobvista / Rayjump / Yeahmobi / Cloudmobi / Algorix
             "rayjump.com",
             "mintegral.com",
             "mindworks-creative.com",
-            // ByteDance Pangle / Toutiao Ad SDK
+            "mobvista.com",
+            "mtgglobals.com",
+            "yeahmobi.com",
+            "cloudmobi.net",
+            "algorix.co",
+            // ByteDance Pangle / Toutiao / Kwai Video Ad SDKs
             "pangle.io",
             "pangleglobal.com",
             "pangolin-sdk-toutiao.com",
             "pangolin-sdk-toutiao-b.com",
             "pangolin-sdk-toutiao1.com",
+            "pglstatp-toutiao.com",
+            "byteoversea.com",
+            "ibytedtos.com",
+            "isnssdk.com",
+            "sgsnssdk.com",
+            "kwai.net",
             // AppLovin MAX
             "applovin.com",
             "applvn.com",
             // Unity Ads / IronSource / Supersonic
             "unityads.unity3d.com",
+            "unityads.co.uk",
             "supersonicads.com",
             "ironsrc.com",
             "ironsrc.mobi",
@@ -180,7 +294,7 @@ public class MovieBoxShieldService extends VpnService {
             "googleadservices.com",
             "admob.com",
             "app-measurement.com",
-            // Vungle / Liftoff / Chartboost / InMobi / Start.io / Fyber / Yandex Ads
+            // Vungle / Liftoff / Chartboost / InMobi / Start.io / Yandex Ads
             "vungle.com",
             "liftoff.io",
             "chartboost.com",
@@ -188,9 +302,15 @@ public class MovieBoxShieldService extends VpnService {
             "inmobicdn.net",
             "startappservice.com",
             "startappexchange.com",
-            "inner-active.mobi",
-            "fyber.com",
             "yandexadexchange.net",
+            // Attribution & Ad-triggering Telemetry SDKs inside MovieBox
+            "adjust.com",
+            "appsflyer.com",
+            "umeng.com",
+            "umengcloud.com",
+            "sensorsdata.cn",
+            "shuzilm.cn",
+            "reyun.com",
             // WebView / H5 Popups, Redirects & Banner Networks inside MovieBox tabs
             "popads.net",
             "popcash.net",
@@ -252,6 +372,10 @@ public class MovieBoxShieldService extends VpnService {
         return blockedAdsCount.get();
     }
 
+    public static long getDnsQueriesCount() {
+        return dnsQueriesCount.get();
+    }
+
     public static String getLastBlockedDomain() {
         return lastBlockedDomain;
     }
@@ -260,19 +384,56 @@ public class MovieBoxShieldService extends VpnService {
         return new long[]{rxBytesTotal.get(), txBytesTotal.get()};
     }
 
+    /**
+     * Matches ALL MovieBox Android package names — critically including "com.community.oneroom"
+     * (COIHUB MovieBox's real package name, which contains "oneroom", NOT "aoneroom"!).
+     */
     public static boolean isMovieBoxPackageName(String pkg) {
         if (pkg == null) return false;
         String lower = pkg.toLowerCase(Locale.US);
-        return lower.contains("moviebox")
-            || lower.contains("mbox")
+        return lower.contains("oneroom")
             || lower.contains("aoneroom")
+            || lower.contains("moviebox")
+            || lower.contains("movie.box")
+            || lower.contains("mbox")
             || lower.contains("inmoviebox")
+            || lower.contains("coihub")
+            || lower.contains("hakunaymatata")
             || lower.contains("showbox")
             || lower.contains("febbox")
             || lower.contains("onstream")
             || lower.contains("hdobox")
             || lower.contains("pikashow")
             || lower.contains("loklok");
+    }
+
+    /**
+     * Checks BOTH package name AND installed app display label so MovieBox can NEVER be excluded
+     * from VpnService regardless of clone/variant package naming.
+     */
+    public static boolean isMovieBoxApp(Context context, String pkg) {
+        if (isMovieBoxPackageName(pkg)) return true;
+        if (context == null || pkg == null || pkg.trim().isEmpty()) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            ApplicationInfo ai = pm.getApplicationInfo(pkg.trim(), 0);
+            CharSequence labelCs = pm.getApplicationLabel(ai);
+            if (labelCs != null) {
+                String label = labelCs.toString().toLowerCase(Locale.US);
+                if (label.contains("moviebox")
+                        || label.contains("movie box")
+                        || label.contains("oneroom")
+                        || label.contains("showbox")
+                        || label.contains("pikashow")
+                        || label.contains("loklok")
+                        || label.contains("onstream")
+                        || label.contains("hdo box")
+                        || label.contains("hdobox")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     public static boolean shouldBlockDomain(String rawDomain) {
@@ -287,7 +448,10 @@ public class MovieBoxShieldService extends VpnService {
         if (MOVIEBOX_CONTENT_ALLOWLIST.contains(d)
                 || d.endsWith(".tranplanet.com")
                 || d.endsWith(".enacdn.net")
+                || d.endsWith(".trasre.com")
                 || d.startsWith("pbcdn")
+                || d.startsWith("pacdn.")
+                || d.startsWith("macdn.")
                 || d.startsWith("hola-api.")) {
             return false;
         }
@@ -297,16 +461,21 @@ public class MovieBoxShieldService extends VpnService {
             return true;
         }
 
-        // 3. Catch any ad subdomain under aoneroom.com / inmoviebox.com / moviebox.*
+        // 3. Catch any ad/minigame subdomain under aoneroom.com / inmoviebox.com / moviebox.* / oneroom.*
         if ((d.endsWith(".aoneroom.com") || d.endsWith(".inmoviebox.com")
-                || d.endsWith(".moviebox.ng") || d.endsWith(".moviebox.ph"))
+                || d.endsWith(".moviebox.ng") || d.endsWith(".moviebox.ph")
+                || d.endsWith(".moviebox.ac") || d.endsWith(".coihub.com"))
                 && (d.startsWith("ads.") || d.startsWith("ad.") || d.startsWith("adx.")
+                    || d.startsWith("adapi.") || d.startsWith("adv.")
                     || d.startsWith("ad-") || d.startsWith("ads-") || d.startsWith("ssp.")
-                    || d.contains(".ads.") || d.contains("adservice"))) {
+                    || d.startsWith("dsp.") || d.startsWith("rtb.") || d.startsWith("vast.")
+                    || d.startsWith("vad.") || d.startsWith("v-ad.") || d.startsWith("video-ad.")
+                    || d.startsWith("minigame.") || d.startsWith("game.") || d.startsWith("games.")
+                    || d.contains(".ads.") || d.contains("-ad.") || d.contains("adservice"))) {
             return true;
         }
 
-        // 4. Suffix match across all 75+ mobile ad & popup networks
+        // 4. Suffix match across all 100+ mobile ad, playable game & popup networks
         for (String suffix : BLOCKED_AD_SUFFIXES) {
             if (d.equals(suffix) || (d.length() > suffix.length()
                     && d.endsWith(suffix)
@@ -359,10 +528,10 @@ public class MovieBoxShieldService extends VpnService {
             }
 
             activeTun = pfd;
-            dnsPool = Executors.newFixedThreadPool(12);
+            dnsPool = Executors.newFixedThreadPool(14);
             running = true;
 
-            Thread worker = new Thread(() -> runPacketLoop(gen, pfd), "MyVPN-MovieBoxShield");
+            Thread worker = new Thread(() -> runPacketLoop(gen, pfd), "MyVPN-MovieBoxShieldV2");
             worker.setDaemon(true);
             readerThread = worker;
             worker.start();
@@ -402,37 +571,67 @@ public class MovieBoxShieldService extends VpnService {
                 builder.setMetered(false);
             }
 
-            // Virtual local DNS sinkhole address — NO 0.0.0.0/0 default route so all video streams
-            // use direct Wi-Fi / 4G at 100% full speed with the user's real residential IP!
-            builder.addAddress(VIRTUAL_TUN_IP, 30);
-            builder.addDnsServer(VIRTUAL_DNS_IP);
-            builder.addRoute(VIRTUAL_DNS_IP, 32);
+            // 1. Dual-Stack IPv4 + IPv6 Virtual DNS Sinkhole (prevents IPv6 Wi-Fi DNS bypass!)
+            // NO 0.0.0.0/0 or ::/0 default route so MovieBox video streams go directly over Wi-Fi/4G
+            // at 100% full speed with the user's real residential IP (0% VPN detection!).
+            builder.addAddress(VIRTUAL_TUN_IPV4, 30);
+            builder.addDnsServer(VIRTUAL_DNS_IPV4);
+            for (String dnsV4 : INTERCEPTED_PUBLIC_DNS_V4) {
+                try {
+                    builder.addRoute(dnsV4, 32);
+                } catch (Exception ignored) {}
+            }
 
-            // Layer-3 blackhole routes for MovieBox's dedicated ad-server IPs (kills cached-IP ads in <0.2ms):
-            // 1. ads.aoneroom.com Alibaba NLB endpoints
-            builder.addRoute("8.211.17.187", 32);
-            builder.addRoute("8.211.45.69", 32);
-            // 2. api.hisavana.com & cc-api.hisavana.com (Transsion Hisavana Ad SDK)
-            builder.addRoute("8.211.19.201", 32);
-            builder.addRoute("8.209.72.227", 32);
-            // 3. api.eagllwin.com & ads.eagllwin.com (Transsion Eagllwin Ad SDK)
-            builder.addRoute("8.211.38.216", 32);
-            builder.addRoute("8.209.76.254", 32);
-            builder.addRoute("155.102.167.192", 29);
-            builder.addRoute("155.102.167.200", 32);
-            builder.addRoute("43.109.125.184", 29);
-            builder.addRoute("43.109.125.192", 32);
-            // 4. api.shalltry.com (Transsion Shalltry Ad SDK)
-            builder.addRoute("34.243.94.191", 32);
-            builder.addRoute("99.80.99.183", 32);
+            try {
+                builder.addAddress(VIRTUAL_TUN_IPV6, 126);
+                builder.addDnsServer(VIRTUAL_DNS_IPV6);
+                for (String dnsV6 : INTERCEPTED_PUBLIC_DNS_V6) {
+                    try {
+                        builder.addRoute(dnsV6, 128);
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
 
-            // Bypass ONLY banking/strict apps — NEVER exclude MovieBox from MovieBoxShieldService!
+            // 2. Alibaba HTTPDNS VIP blackhole routes:
+            // Alibaba/Transsion Android SDKs resolve ad domains via raw HTTPS to 203.107.1.0/24 &
+            // 106.11.232.13 to bypass system DNS, falling back immediately to standard DNS on TCP RST.
+            builder.addRoute("203.107.1.0", 24);
+            builder.addRoute("106.11.232.13", 32);
+
+            // 3. Dedicated MovieBox / Hisavana / Eagllwin / Shalltry / MiniGame / Flat-Ads IP blackholes:
+            // (Kills cached-IP ad requests in <0.2ms with instant TCP RST; never includes shared CDNs)
+            builder.addRoute("8.211.17.187", 32);   // ads.aoneroom.com
+            builder.addRoute("8.211.45.69", 32);    // ads.aoneroom.com
+            builder.addRoute("8.211.19.201", 32);   // api.hisavana.com / cc-api.hisavana.com
+            builder.addRoute("8.209.72.227", 32);   // api.hisavana.com / cc-api.hisavana.com
+            builder.addRoute("8.211.38.216", 32);   // api.eagllwin.com
+            builder.addRoute("8.209.76.254", 32);   // api.eagllwin.com
+            builder.addRoute("8.209.83.194", 32);   // api.eagllwin.com
+            builder.addRoute("163.181.201.182", 31); // ads.eagllwin.com
+            builder.addRoute("163.181.201.184", 29); // ads.eagllwin.com
+            builder.addRoute("155.102.167.192", 29); // ads.eagllwin.com
+            builder.addRoute("155.102.167.200", 32); // ads.eagllwin.com
+            builder.addRoute("43.109.125.184", 29);  // ads.eagllwin.com
+            builder.addRoute("43.109.125.192", 32);  // ads.eagllwin.com
+            builder.addRoute("34.243.94.191", 32);   // api.shalltry.com
+            builder.addRoute("99.80.99.183", 32);    // api.shalltry.com
+            builder.addRoute("65.1.40.227", 32);     // api.shalltry.com
+            builder.addRoute("13.202.58.119", 32);   // api.shalltry.com
+            builder.addRoute("47.84.89.61", 32);     // api.minigame.com / res.minigame.com
+            builder.addRoute("47.236.243.138", 32);  // api.minigame.com / res.minigame.com
+            builder.addRoute("47.82.151.236", 32);   // api.flat-ads.com
+            builder.addRoute("47.79.254.206", 32);   // api.flat-ads.com
+            builder.addRoute("8.209.73.24", 32);     // dsu-h5-a.sparkle0.com / shallspark.com
+            builder.addRoute("8.211.62.255", 32);    // dsu-h5-a.sparkle0.com / shallspark.com
+
+            // 4. Bypass ONLY banking/strict apps — NEVER exclude com.community.oneroom / MovieBox!
+            Context appCtx = getApplicationContext();
             String selfPkg = getPackageName();
             if (excludedApps != null) {
                 for (String rawPkg : excludedApps) {
                     if (rawPkg == null) continue;
                     String pkg = rawPkg.trim();
-                    if (pkg.isEmpty() || pkg.equals(selfPkg) || isMovieBoxPackageName(pkg)) {
+                    if (pkg.isEmpty() || pkg.equals(selfPkg) || isMovieBoxApp(appCtx, pkg)) {
                         continue;
                     }
                     try {
@@ -463,45 +662,11 @@ public class MovieBoxShieldService extends VpnService {
 
                 if (len < 20) continue;
                 int version = (buf[0] >>> 4) & 0x0F;
-                if (version != 4) continue;
 
-                int ihl = (buf[0] & 0x0F) * 4;
-                if (ihl < 20 || len < ihl) continue;
-
-                int ipTotalLen = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
-                int pktLen = (ipTotalLen >= ihl && ipTotalLen <= len) ? ipTotalLen : len;
-                int proto = buf[9] & 0xFF;
-
-                byte[] srcIp = new byte[]{buf[12], buf[13], buf[14], buf[15]};
-                byte[] dstIp = new byte[]{buf[16], buf[17], buf[18], buf[19]};
-
-                if (proto == 17 && pktLen >= ihl + 8) {
-                    // UDP Packet
-                    int srcPort = ((buf[ihl] & 0xFF) << 8) | (buf[ihl + 1] & 0xFF);
-                    int dstPort = ((buf[ihl + 2] & 0xFF) << 8) | (buf[ihl + 3] & 0xFF);
-                    int udpLen = ((buf[ihl + 4] & 0xFF) << 8) | (buf[ihl + 5] & 0xFF);
-                    int dnsOff = ihl + 8;
-                    int dnsLen = Math.min(pktLen - dnsOff, Math.max(0, udpLen - 8));
-
-                    if (dstPort == 53 && dnsLen >= 12 && isVirtualDnsIp(dstIp)) {
-                        handleDnsQueryPacket(gen, buf, dnsOff, dnsLen, srcIp, srcPort, dstIp, dstPort, tunOut, writeLock);
-                    } else if (!isVirtualDnsIp(dstIp)) {
-                        // Blackholed UDP (e.g. QUIC/HTTP3 attempt to MovieBox ad IP) -> drop & count
-                        blockedAdsCount.incrementAndGet();
-                    }
-                } else if (proto == 6 && pktLen >= ihl + 20) {
-                    // TCP Packet (either Android DoT port 853 probe or MovieBox TCP ad connection to blackholed Ad IP)
-                    int flags = buf[ihl + 13] & 0xFF;
-                    if ((flags & 0x04) == 0) {
-                        byte[] rstPkt = buildTcpResetPacket(buf, ihl, pktLen, srcIp, dstIp);
-                        if (rstPkt != null) {
-                            writeTunPacket(tunOut, writeLock, rstPkt);
-                        }
-                        int dstPort = ((buf[ihl + 2] & 0xFF) << 8) | (buf[ihl + 3] & 0xFF);
-                        if (!isVirtualDnsIp(dstIp) && dstPort != 853) {
-                            blockedAdsCount.incrementAndGet();
-                        }
-                    }
+                if (version == 4) {
+                    handleIpv4Packet(gen, buf, len, tunOut, writeLock);
+                } else if (version == 6 && len >= 40) {
+                    handleIpv6Packet(gen, buf, len, tunOut, writeLock);
                 }
             }
         } catch (Exception ignored) {
@@ -513,15 +678,104 @@ public class MovieBoxShieldService extends VpnService {
         }
     }
 
-    private static boolean isVirtualDnsIp(byte[] ip) {
-        return ip[0] == VIRTUAL_DNS_BYTES[0]
-            && ip[1] == VIRTUAL_DNS_BYTES[1]
-            && ip[2] == VIRTUAL_DNS_BYTES[2]
-            && ip[3] == VIRTUAL_DNS_BYTES[3];
+    private void handleIpv4Packet(
+            long gen,
+            byte[] buf,
+            int len,
+            FileOutputStream tunOut,
+            Object writeLock) {
+        int ihl = (buf[0] & 0x0F) * 4;
+        if (ihl < 20 || len < ihl) return;
+
+        int ipTotalLen = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+        int pktLen = (ipTotalLen >= ihl && ipTotalLen <= len) ? ipTotalLen : len;
+        int proto = buf[9] & 0xFF;
+
+        byte[] srcIp = new byte[]{buf[12], buf[13], buf[14], buf[15]};
+        byte[] dstIp = new byte[]{buf[16], buf[17], buf[18], buf[19]};
+
+        if (proto == 17 && pktLen >= ihl + 8) {
+            int srcPort = ((buf[ihl] & 0xFF) << 8) | (buf[ihl + 1] & 0xFF);
+            int dstPort = ((buf[ihl + 2] & 0xFF) << 8) | (buf[ihl + 3] & 0xFF);
+            int udpLen = ((buf[ihl + 4] & 0xFF) << 8) | (buf[ihl + 5] & 0xFF);
+            int dnsOff = ihl + 8;
+            int dnsLen = Math.min(pktLen - dnsOff, Math.max(0, udpLen - 8));
+
+            // Intercept UDP port 53 to ANY routed DNS IP (10.215.173.2, 8.8.8.8, 1.1.1.1, 223.5.5.5, etc.)
+            if (dstPort == 53 && dnsLen >= 12) {
+                handleDnsQueryPacket(gen, false, buf, dnsOff, dnsLen, srcIp, srcPort, dstIp, dstPort, tunOut, writeLock);
+            } else if (dstPort != 443 && dstPort != 853) {
+                blockedAdsCount.incrementAndGet();
+            }
+        } else if (proto == 6 && pktLen >= ihl + 20) {
+            // Instant TCP RST,ACK for DoT (853), TCP-DNS/DoH on routed DNS IPs, Alibaba HTTPDNS, and blackholed Ad IPs
+            int flags = buf[ihl + 13] & 0xFF;
+            if ((flags & 0x04) == 0) {
+                byte[] rstPkt = buildIpv4TcpResetPacket(buf, ihl, pktLen, srcIp, dstIp);
+                if (rstPkt != null) {
+                    writeTunPacket(tunOut, writeLock, rstPkt);
+                }
+                int dstPort = ((buf[ihl + 2] & 0xFF) << 8) | (buf[ihl + 3] & 0xFF);
+                if (dstPort != 853 && dstPort != 53 && !isInterceptedDnsIpv4(dstIp)) {
+                    blockedAdsCount.incrementAndGet();
+                }
+            }
+        }
+    }
+
+    private void handleIpv6Packet(
+            long gen,
+            byte[] buf,
+            int len,
+            FileOutputStream tunOut,
+            Object writeLock) {
+        int payloadLenField = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+        int pktLen = (40 + payloadLenField <= len && payloadLenField > 0) ? (40 + payloadLenField) : len;
+        int nextHeader = buf[6] & 0xFF;
+
+        byte[] srcIp = new byte[16];
+        byte[] dstIp = new byte[16];
+        System.arraycopy(buf, 8, srcIp, 0, 16);
+        System.arraycopy(buf, 24, dstIp, 0, 16);
+
+        int l4Off = 40;
+        if (nextHeader == 17 && pktLen >= l4Off + 8) {
+            int srcPort = ((buf[l4Off] & 0xFF) << 8) | (buf[l4Off + 1] & 0xFF);
+            int dstPort = ((buf[l4Off + 2] & 0xFF) << 8) | (buf[l4Off + 3] & 0xFF);
+            int udpLen = ((buf[l4Off + 4] & 0xFF) << 8) | (buf[l4Off + 5] & 0xFF);
+            int dnsOff = l4Off + 8;
+            int dnsLen = Math.min(pktLen - dnsOff, Math.max(0, udpLen - 8));
+
+            if (dstPort == 53 && dnsLen >= 12) {
+                handleDnsQueryPacket(gen, true, buf, dnsOff, dnsLen, srcIp, srcPort, dstIp, dstPort, tunOut, writeLock);
+            }
+        } else if (nextHeader == 6 && pktLen >= l4Off + 20) {
+            int flags = buf[l4Off + 13] & 0xFF;
+            if ((flags & 0x04) == 0) {
+                byte[] rstPkt = buildIpv6TcpResetPacket(buf, l4Off, pktLen, srcIp, dstIp);
+                if (rstPkt != null) {
+                    writeTunPacket(tunOut, writeLock, rstPkt);
+                }
+            }
+        }
+    }
+
+    private static boolean isInterceptedDnsIpv4(byte[] ip) {
+        int a = ip[0] & 0xFF;
+        int b = ip[1] & 0xFF;
+        int c = ip[2] & 0xFF;
+        int d = ip[3] & 0xFF;
+        if (a == 10 && b == 215 && c == 173 && d == 2) return true;
+        if (a == 8 && b == 8 && (c == 8 || c == 4)) return true;
+        if (a == 1 && (b == 1 || b == 0) && c == 0 && d == 1) return true;
+        if (a == 223 && (b == 5 || b == 6)) return true;
+        if (a == 119 && b == 29 && c == 29 && d == 29) return true;
+        return a == 182 && b == 254 && c == 116 && d == 116;
     }
 
     private void handleDnsQueryPacket(
             final long gen,
+            final boolean ipv6,
             byte[] pkt,
             int dnsOff,
             int dnsLen,
@@ -532,7 +786,8 @@ public class MovieBoxShieldService extends VpnService {
             final FileOutputStream tunOut,
             final Object writeLock) {
 
-        // Parse QNAME and QTYPE from first Question entry
+        dnsQueriesCount.incrementAndGet();
+
         int pos = dnsOff + 12;
         int limit = dnsOff + dnsLen;
         StringBuilder qnameSb = new StringBuilder(64);
@@ -564,7 +819,9 @@ public class MovieBoxShieldService extends VpnService {
 
             if (shouldBlockDomain(qname)) {
                 byte[] blockedDns = buildBlockedDnsPayload(pkt, dnsOff, questionEnd, qtype);
-                byte[] outIpPkt = wrapUdpPacket(serverIp, serverPort, clientIp, clientPort, blockedDns, blockedDns.length);
+                byte[] outIpPkt = ipv6
+                    ? wrapIpv6UdpPacket(serverIp, serverPort, clientIp, clientPort, blockedDns, blockedDns.length)
+                    : wrapIpv4UdpPacket(serverIp, serverPort, clientIp, clientPort, blockedDns, blockedDns.length);
                 writeTunPacket(tunOut, writeLock, outIpPkt);
                 blockedAdsCount.incrementAndGet();
                 lastBlockedDomain = qname;
@@ -572,7 +829,6 @@ public class MovieBoxShieldService extends VpnService {
             }
         }
 
-        // Allowed domain -> forward asynchronously via protected physical socket to AdGuard DNS
         final byte[] queryCopy = new byte[dnsLen];
         System.arraycopy(pkt, dnsOff, queryCopy, 0, dnsLen);
 
@@ -583,7 +839,9 @@ public class MovieBoxShieldService extends VpnService {
             if (!running || gen != sessionGeneration) return;
             byte[] resp = resolveUpstreamProtected(queryCopy);
             if (resp != null && resp.length >= 12 && running && gen == sessionGeneration) {
-                byte[] outIpPkt = wrapUdpPacket(serverIp, serverPort, clientIp, clientPort, resp, resp.length);
+                byte[] outIpPkt = ipv6
+                    ? wrapIpv6UdpPacket(serverIp, serverPort, clientIp, clientPort, resp, resp.length)
+                    : wrapIpv4UdpPacket(serverIp, serverPort, clientIp, clientPort, resp, resp.length);
                 writeTunPacket(tunOut, writeLock, outIpPkt);
             }
         });
@@ -687,30 +945,23 @@ public class MovieBoxShieldService extends VpnService {
         int extraAnsLen = (qtype == 1) ? 16 : (qtype == 28 ? 28 : 0);
         byte[] out = new byte[12 + qSectionLen + extraAnsLen];
 
-        // Transaction ID
         out[0] = pkt[dnsOff];
         out[1] = pkt[dnsOff + 1];
-        // Flags: QR=1, Opcode=0, RD preserved, RA=1, RCODE=0 (NOERROR sinkhole)
         out[2] = (byte) (0x80 | (pkt[dnsOff + 2] & 0x01));
         out[3] = (byte) 0x80;
-        // QDCOUNT = 1
         out[4] = 0x00;
         out[5] = 0x01;
-        // ANCOUNT = 1 for A/AAAA, 0 for HTTPS/SVCB/other
         out[6] = 0x00;
         out[7] = (byte) (extraAnsLen > 0 ? 0x01 : 0x00);
-        // NSCOUNT = 0, ARCOUNT = 0
         out[8] = 0x00;
         out[9] = 0x00;
         out[10] = 0x00;
         out[11] = 0x00;
 
-        // Copy Question section verbatim
         System.arraycopy(pkt, dnsOff + 12, out, 12, qSectionLen);
 
         int ansOff = 12 + qSectionLen;
         if (qtype == 1) {
-            // IPv4 A -> 0.0.0.0 (TTL 60s)
             out[ansOff] = (byte) 0xC0;
             out[ansOff + 1] = 0x0C;
             out[ansOff + 2] = 0x00;
@@ -723,9 +974,7 @@ public class MovieBoxShieldService extends VpnService {
             out[ansOff + 9] = 0x3C;
             out[ansOff + 10] = 0x00;
             out[ansOff + 11] = 0x04;
-            // 0.0.0.0 bytes already 0
         } else if (qtype == 28) {
-            // IPv6 AAAA -> :: (TTL 60s)
             out[ansOff] = (byte) 0xC0;
             out[ansOff + 1] = 0x0C;
             out[ansOff + 2] = 0x00;
@@ -738,12 +987,11 @@ public class MovieBoxShieldService extends VpnService {
             out[ansOff + 9] = 0x3C;
             out[ansOff + 10] = 0x00;
             out[ansOff + 11] = 0x10;
-            // 16 zero bytes already 0
         }
         return out;
     }
 
-    private static byte[] wrapUdpPacket(
+    private static byte[] wrapIpv4UdpPacket(
             byte[] srcIp,
             int srcPort,
             byte[] dstIp,
@@ -754,19 +1002,16 @@ public class MovieBoxShieldService extends VpnService {
         int totalLen = 20 + udpLen;
         byte[] pkt = new byte[totalLen];
 
-        // IPv4 Header (20 bytes)
         pkt[0] = 0x45;
         pkt[1] = 0x00;
         pkt[2] = (byte) ((totalLen >>> 8) & 0xFF);
         pkt[3] = (byte) (totalLen & 0xFF);
         pkt[4] = 0x00;
         pkt[5] = 0x00;
-        pkt[6] = 0x40; // Don't Fragment
+        pkt[6] = 0x40;
         pkt[7] = 0x00;
-        pkt[8] = 64;   // TTL
-        pkt[9] = 17;   // UDP
-        pkt[10] = 0x00;
-        pkt[11] = 0x00;
+        pkt[8] = 64;
+        pkt[9] = 17;
         System.arraycopy(srcIp, 0, pkt, 12, 4);
         System.arraycopy(dstIp, 0, pkt, 16, 4);
 
@@ -774,7 +1019,6 @@ public class MovieBoxShieldService extends VpnService {
         pkt[10] = (byte) ((ipCsum >>> 8) & 0xFF);
         pkt[11] = (byte) (ipCsum & 0xFF);
 
-        // UDP Header (checksum 0x0000 is valid in IPv4 per RFC 768)
         pkt[20] = (byte) ((srcPort >>> 8) & 0xFF);
         pkt[21] = (byte) (srcPort & 0xFF);
         pkt[22] = (byte) ((dstPort >>> 8) & 0xFF);
@@ -788,7 +1032,49 @@ public class MovieBoxShieldService extends VpnService {
         return pkt;
     }
 
-    private static byte[] buildTcpResetPacket(byte[] inPkt, int ihl, int pktLen, byte[] inSrcIp, byte[] inDstIp) {
+    private static byte[] wrapIpv6UdpPacket(
+            byte[] srcIp,
+            int srcPort,
+            byte[] dstIp,
+            int dstPort,
+            byte[] payload,
+            int payloadLen) {
+        int udpLen = 8 + payloadLen;
+        int totalLen = 40 + udpLen;
+        byte[] pkt = new byte[totalLen];
+
+        // IPv6 Header (40 bytes): Version=6, Payload Length=udpLen, Next Header=17 (UDP), Hop Limit=64
+        pkt[0] = 0x60;
+        pkt[1] = 0x00;
+        pkt[2] = 0x00;
+        pkt[3] = 0x00;
+        pkt[4] = (byte) ((udpLen >>> 8) & 0xFF);
+        pkt[5] = (byte) (udpLen & 0xFF);
+        pkt[6] = 17;
+        pkt[7] = 64;
+        System.arraycopy(srcIp, 0, pkt, 8, 16);
+        System.arraycopy(dstIp, 0, pkt, 24, 16);
+
+        // UDP Header (IPv6 requires mandatory non-zero UDP checksum per RFC 8200)
+        pkt[40] = (byte) ((srcPort >>> 8) & 0xFF);
+        pkt[41] = (byte) (srcPort & 0xFF);
+        pkt[42] = (byte) ((dstPort >>> 8) & 0xFF);
+        pkt[43] = (byte) (dstPort & 0xFF);
+        pkt[44] = (byte) ((udpLen >>> 8) & 0xFF);
+        pkt[45] = (byte) (udpLen & 0xFF);
+        pkt[46] = 0x00;
+        pkt[47] = 0x00;
+
+        System.arraycopy(payload, 0, pkt, 48, payloadLen);
+
+        int udpCsum = computeIpv6L4Checksum(pkt, 8, 24, 17, 40, udpLen);
+        if (udpCsum == 0) udpCsum = 0xFFFF;
+        pkt[46] = (byte) ((udpCsum >>> 8) & 0xFF);
+        pkt[47] = (byte) (udpCsum & 0xFF);
+        return pkt;
+    }
+
+    private static byte[] buildIpv4TcpResetPacket(byte[] inPkt, int ihl, int pktLen, byte[] inSrcIp, byte[] inDstIp) {
         int srcPort = ((inPkt[ihl] & 0xFF) << 8) | (inPkt[ihl + 1] & 0xFF);
         int dstPort = ((inPkt[ihl + 2] & 0xFF) << 8) | (inPkt[ihl + 3] & 0xFF);
         long inSeq = readUint32(inPkt, ihl + 4);
@@ -804,17 +1090,16 @@ public class MovieBoxShieldService extends VpnService {
         if ((flags & 0x10) != 0) {
             outSeq = inAck;
             outAck = 0L;
-            outFlags = 0x04; // RST
+            outFlags = 0x04;
         } else {
             long advance = payloadLen + ((flags & 0x02) != 0 ? 1L : 0L) + ((flags & 0x01) != 0 ? 1L : 0L);
             if (advance == 0L) advance = 1L;
             outSeq = 0L;
             outAck = (inSeq + advance) & 0xFFFFFFFFL;
-            outFlags = 0x14; // RST | ACK
+            outFlags = 0x14;
         }
 
         byte[] out = new byte[40];
-        // IPv4 Header
         out[0] = 0x45;
         out[1] = 0x00;
         out[2] = 0x00;
@@ -824,32 +1109,74 @@ public class MovieBoxShieldService extends VpnService {
         out[6] = 0x40;
         out[7] = 0x00;
         out[8] = 64;
-        out[9] = 6; // TCP
+        out[9] = 6;
         System.arraycopy(inDstIp, 0, out, 12, 4);
         System.arraycopy(inSrcIp, 0, out, 16, 4);
         int ipCsum = computeIpv4Checksum(out, 0, 20);
         out[10] = (byte) ((ipCsum >>> 8) & 0xFF);
         out[11] = (byte) (ipCsum & 0xFF);
 
-        // TCP Header
         out[20] = (byte) ((dstPort >>> 8) & 0xFF);
         out[21] = (byte) (dstPort & 0xFF);
         out[22] = (byte) ((srcPort >>> 8) & 0xFF);
         out[23] = (byte) (srcPort & 0xFF);
         writeUint32(out, 24, outSeq);
         writeUint32(out, 28, outAck);
-        out[32] = 0x50; // 20-byte TCP header
+        out[32] = 0x50;
         out[33] = (byte) outFlags;
-        out[34] = 0x00;
-        out[35] = 0x00;
-        out[36] = 0x00;
-        out[37] = 0x00;
-        out[38] = 0x00;
-        out[39] = 0x00;
 
-        int tcpCsum = computeTcpChecksum(out, 12, 16, 20, 20);
+        int tcpCsum = computeIpv4TcpChecksum(out, 12, 16, 20, 20);
         out[36] = (byte) ((tcpCsum >>> 8) & 0xFF);
         out[37] = (byte) (tcpCsum & 0xFF);
+        return out;
+    }
+
+    private static byte[] buildIpv6TcpResetPacket(byte[] inPkt, int l4Off, int pktLen, byte[] inSrcIp, byte[] inDstIp) {
+        int srcPort = ((inPkt[l4Off] & 0xFF) << 8) | (inPkt[l4Off + 1] & 0xFF);
+        int dstPort = ((inPkt[l4Off + 2] & 0xFF) << 8) | (inPkt[l4Off + 3] & 0xFF);
+        long inSeq = readUint32(inPkt, l4Off + 4);
+        long inAck = readUint32(inPkt, l4Off + 8);
+        int tcpHdrLen = ((inPkt[l4Off + 12] >>> 4) & 0x0F) * 4;
+        if (tcpHdrLen < 20) tcpHdrLen = 20;
+        int flags = inPkt[l4Off + 13] & 0xFF;
+        int payloadLen = Math.max(0, pktLen - l4Off - tcpHdrLen);
+
+        long outSeq;
+        long outAck;
+        int outFlags;
+        if ((flags & 0x10) != 0) {
+            outSeq = inAck;
+            outAck = 0L;
+            outFlags = 0x04;
+        } else {
+            long advance = payloadLen + ((flags & 0x02) != 0 ? 1L : 0L) + ((flags & 0x01) != 0 ? 1L : 0L);
+            if (advance == 0L) advance = 1L;
+            outSeq = 0L;
+            outAck = (inSeq + advance) & 0xFFFFFFFFL;
+            outFlags = 0x14;
+        }
+
+        byte[] out = new byte[60];
+        out[0] = 0x60;
+        out[4] = 0x00;
+        out[5] = 20;
+        out[6] = 6;
+        out[7] = 64;
+        System.arraycopy(inDstIp, 0, out, 8, 16);
+        System.arraycopy(inSrcIp, 0, out, 24, 16);
+
+        out[40] = (byte) ((dstPort >>> 8) & 0xFF);
+        out[41] = (byte) (dstPort & 0xFF);
+        out[42] = (byte) ((srcPort >>> 8) & 0xFF);
+        out[43] = (byte) (srcPort & 0xFF);
+        writeUint32(out, 44, outSeq);
+        writeUint32(out, 48, outAck);
+        out[52] = 0x50;
+        out[53] = (byte) outFlags;
+
+        int tcpCsum = computeIpv6L4Checksum(out, 8, 24, 6, 40, 20);
+        out[56] = (byte) ((tcpCsum >>> 8) & 0xFF);
+        out[57] = (byte) (tcpCsum & 0xFF);
         return out;
     }
 
@@ -880,17 +1207,37 @@ public class MovieBoxShieldService extends VpnService {
         return (int) (~sum & 0xFFFFL);
     }
 
-    private static int computeTcpChecksum(byte[] buf, int srcIpOff, int dstIpOff, int tcpOff, int tcpLen) {
+    private static int computeIpv4TcpChecksum(byte[] buf, int srcIpOff, int dstIpOff, int tcpOff, int tcpLen) {
         long sum = 0L;
         for (int i = 0; i < 4; i += 2) {
             sum += ((buf[srcIpOff + i] & 0xFF) << 8) | (buf[srcIpOff + i + 1] & 0xFF);
             sum += ((buf[dstIpOff + i] & 0xFF) << 8) | (buf[dstIpOff + i + 1] & 0xFF);
         }
-        sum += 6; // Protocol TCP
+        sum += 6;
         sum += tcpLen;
         for (int i = 0; i < tcpLen; i += 2) {
             int word = ((buf[tcpOff + i] & 0xFF) << 8)
                 | ((i + 1 < tcpLen) ? (buf[tcpOff + i + 1] & 0xFF) : 0);
+            sum += word;
+        }
+        while ((sum >>> 16) != 0) {
+            sum = (sum & 0xFFFFL) + (sum >>> 16);
+        }
+        return (int) (~sum & 0xFFFFL);
+    }
+
+    private static int computeIpv6L4Checksum(byte[] buf, int srcIpOff, int dstIpOff, int nextHeader, int l4Off, int l4Len) {
+        long sum = 0L;
+        for (int i = 0; i < 16; i += 2) {
+            sum += ((buf[srcIpOff + i] & 0xFF) << 8) | (buf[srcIpOff + i + 1] & 0xFF);
+            sum += ((buf[dstIpOff + i] & 0xFF) << 8) | (buf[dstIpOff + i + 1] & 0xFF);
+        }
+        sum += (l4Len >>> 16) & 0xFFFFL;
+        sum += l4Len & 0xFFFFL;
+        sum += nextHeader & 0xFF;
+        for (int i = 0; i < l4Len; i += 2) {
+            int word = ((buf[l4Off + i] & 0xFF) << 8)
+                | ((i + 1 < l4Len) ? (buf[l4Off + i + 1] & 0xFF) : 0);
             sum += word;
         }
         while ((sum >>> 16) != 0) {

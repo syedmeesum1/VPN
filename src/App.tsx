@@ -445,7 +445,7 @@ export function App() {
                   MyVPN Personal Tunnel
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.40'} · {Math.max(countryCount, 9)} Countries · MovieBox Zero-Ad Shield
+                  {release?.tagName || 'v1.0.41'} · {Math.max(countryCount, 9)} Countries · MovieBox Zero-Ad Shield
                 </p>
               </div>
               <span
