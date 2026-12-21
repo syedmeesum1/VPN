@@ -445,7 +445,7 @@ export function App() {
                   MyVPN Personal Tunnel
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.39'} · {Math.max(countryCount, 9)} Countries · Stealth Anti-VPN Detection
+                  {release?.tagName || 'v1.0.40'} · {Math.max(countryCount, 9)} Countries · MovieBox Zero-Ad Shield
                 </p>
               </div>
               <span
@@ -1007,8 +1007,13 @@ export function App() {
                     {(
                       [
                         {
+                          key: 'ios-moviebox-zero',
+                          label: 'iOS MovieBox Zero-Ad Shield (.mobileconfig)',
+                          href: '/api/ios/dns-shield.mobileconfig?mode=moviebox',
+                        },
+                        {
                           key: 'ios-adblock',
-                          label: 'iOS MovieBox & App AdBlocker (.mobileconfig)',
+                          label: 'iOS AdGuard System AdBlocker (.mobileconfig)',
                           href: '/ios/MyVPN-iOS-AdBlocker.mobileconfig',
                         },
                         {
@@ -1244,7 +1249,7 @@ export function App() {
                   </div>
 
                   <p className="text-sm text-slate-400 leading-relaxed">
-                    Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with MovieBox &amp; Banking Anti-VPN Detection stealth bypass, Zero-VPN Private DNS AdBlocker, Slow-Net MTU 1360 stabilizer, and in-app auto-updater.
+                    Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with on-device MovieBox Zero-Ad Shield (<code className="text-slate-200">AdFree</code> packet sinkhole for <code className="text-slate-200">ads.aoneroom.com</code> &amp; Hisavana), Banking Anti-VPN bypass, Slow-Net MTU 1360 stabilizer, and auto-updater.
                   </p>
 
                   <div className="py-4 flex flex-col items-center border-t border-b border-[#222F48]">

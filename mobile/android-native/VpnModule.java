@@ -83,6 +83,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     // Shared static tunnel engine so VpnKeepAliveService can heal tunnels natively in background
     private static GoBackend sharedBackend;
     private static volatile boolean ovpnMode = false;
+    private static volatile boolean adShieldMode = false;
     private static volatile long ovpnBaseRx = 0L;
     private static volatile long ovpnBaseTx = 0L;
     private static volatile boolean connectingNow = false;
@@ -169,6 +170,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
         connectingNow = true;
         try {
             List<String> savedExcluded = filterInstalledPackagesStatic(appCtx, VpnKeepAliveService.getSavedExcludedApps(appCtx));
+            if (isAdShieldConfigStatic(savedCfg)) {
+                try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                stopWgTcpBridge();
+                MyOpenVpnService.stopTunnel(appCtx);
+                try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
+                ovpnMode = false;
+                adShieldMode = true;
+                MovieBoxShieldService.startShield(appCtx, savedExcluded);
+                return;
+            }
+            if (adShieldMode || MovieBoxShieldService.isRunning()) {
+                MovieBoxShieldService.stopShield(appCtx);
+                adShieldMode = false;
+            }
             if (isOpenVpnConfigStatic(savedCfg)) {
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                 stopWgTcpBridge();
@@ -387,13 +402,15 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     m.putString("packageName", pkg);
                     m.putString("label", label);
                     m.putString("category", cat);
-                    m.putBoolean("vpnSensitive", !"other".equals(cat));
+                    // CRITICAL: Only banking/payment apps should be excluded from VPN.
+                    // Excluding MovieBox from VpnService bypasses MyVPN's AdBlocker!
+                    m.putBoolean("vpnSensitive", "banking".equals(cat));
                     items.add(m);
                 }
                 Collections.sort(items, (a, b) -> {
-                    boolean sa = a.getBoolean("vpnSensitive");
-                    boolean sb = b.getBoolean("vpnSensitive");
-                    if (sa != sb) return sa ? -1 : 1;
+                    int rankA = "banking".equals(a.getString("category")) ? 0 : ("moviebox".equals(a.getString("category")) ? 1 : 2);
+                    int rankB = "banking".equals(b.getString("category")) ? 0 : ("moviebox".equals(b.getString("category")) ? 1 : 2);
+                    if (rankA != rankB) return rankA - rankB;
                     return a.getString("label").compareToIgnoreCase(b.getString("label"));
                 });
                 WritableArray arr = Arguments.createArray();
@@ -415,11 +432,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null);
                 } catch (Exception ignored) {}
                 stopWgTcpBridge();
+                MovieBoxShieldService.stopShield(appCtx);
                 MyOpenVpnService.stopTunnel(appCtx);
                 try {
                     OpenVPNService.Companion.stopService(appCtx);
                 } catch (Exception ignored) {}
                 ovpnMode = false;
+                adShieldMode = false;
                 promise.resolve(true);
             } catch (Exception e) {
                 promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
@@ -430,7 +449,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void status(Promise promise) {
         Context appCtx = getReactApplicationContext().getApplicationContext();
-        if (MyOpenVpnService.isConnected()) {
+        if (MovieBoxShieldService.isRunning() || MyOpenVpnService.isConnected()) {
             promise.resolve("UP");
             return;
         }
@@ -448,7 +467,16 @@ public class VpnModule extends ReactContextBaseJavaModule {
         WritableMap map = Arguments.createMap();
         Context appCtx = getReactApplicationContext().getApplicationContext();
         try {
-            if (ovpnMode || MyOpenVpnService.isConnected()) {
+            map.putDouble("blockedAds", (double) MovieBoxShieldService.getBlockedCount());
+            map.putString("lastBlockedDomain", MovieBoxShieldService.getLastBlockedDomain());
+            map.putBoolean("adShieldActive", MovieBoxShieldService.isRunning());
+            if (adShieldMode || MovieBoxShieldService.isRunning()) {
+                long[] tb = MovieBoxShieldService.getTrafficBytes();
+                long physRx = Math.max(0L, TrafficStats.getTotalRxBytes() - ovpnBaseRx);
+                long physTx = Math.max(0L, TrafficStats.getTotalTxBytes() - ovpnBaseTx);
+                map.putDouble("rx", (double) Math.max(tb[0], physRx));
+                map.putDouble("tx", (double) Math.max(tb[1], physTx));
+            } else if (ovpnMode || MyOpenVpnService.isConnected()) {
                 long[] tb = MyOpenVpnService.getTransportBytes();
                 long rx = tb[0];
                 long tx = tb[1];
@@ -466,6 +494,9 @@ public class VpnModule extends ReactContextBaseJavaModule {
         } catch (Exception e) {
             map.putDouble("rx", 0);
             map.putDouble("tx", 0);
+            map.putDouble("blockedAds", (double) MovieBoxShieldService.getBlockedCount());
+            map.putString("lastBlockedDomain", MovieBoxShieldService.getLastBlockedDomain());
+            map.putBoolean("adShieldActive", MovieBoxShieldService.isRunning());
         }
         promise.resolve(map);
     }
@@ -871,7 +902,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     public static boolean isSystemVpnActiveStatic(Context context) {
-        if (MyOpenVpnService.isConnected()) {
+        if (MovieBoxShieldService.isRunning() || MyOpenVpnService.isConnected()) {
             return true;
         }
         try {
@@ -901,8 +932,12 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return false;
     }
 
+    private static boolean isAdShieldConfigStatic(String cfg) {
+        return cfg != null && cfg.trim().toUpperCase().contains(MovieBoxShieldService.CONFIG_MARKER);
+    }
+
     private static boolean isOpenVpnConfigStatic(String cfg) {
-        return !cfg.contains("[Interface]") && (cfg.contains("remote ") || cfg.contains("<ca>"));
+        return !isAdShieldConfigStatic(cfg) && !cfg.contains("[Interface]") && (cfg.contains("remote ") || cfg.contains("<ca>"));
     }
 
     private static String buildFallbackWarpConfigStatic() {
@@ -1598,6 +1633,52 @@ public class VpnModule extends ReactContextBaseJavaModule {
             List<String> validExcluded = filterInstalledPackagesStatic(appCtx, excluded);
             connectingNow = true;
             try {
+                if (isAdShieldConfigStatic(cfg)) {
+                    try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                    stopWgTcpBridge();
+                    if (ovpnMode || MyOpenVpnService.isConnected()) {
+                        MyOpenVpnService.stopTunnel(appCtx);
+                        try { OpenVPNService.Companion.stopService(appCtx); } catch (Exception ignored) {}
+                        ovpnMode = false;
+                        waitForVpnDown(appCtx, 1200L);
+                    }
+                    VpnKeepAliveService.start(appCtx, "MovieBox Zero-Ad Shield");
+                    adShieldMode = true;
+                    ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
+                    ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
+                    MovieBoxShieldService.startShield(appCtx, validExcluded);
+
+                    long shieldDeadline = System.currentTimeMillis() + 3000L;
+                    boolean shieldUp = false;
+                    while (System.currentTimeMillis() < shieldDeadline) {
+                        if (MovieBoxShieldService.isRunning()) {
+                            shieldUp = true;
+                            break;
+                        }
+                        Thread.sleep(60);
+                    }
+                    if (!shieldUp) {
+                        MovieBoxShieldService.stopShield(appCtx);
+                        VpnKeepAliveService.stop(appCtx);
+                        adShieldMode = false;
+                        promise.reject("ADSHIELD", "Could not start MovieBox Zero-Ad Shield.");
+                        return;
+                    }
+                    VpnKeepAliveService.saveTunnelState(appCtx, MovieBoxShieldService.CONFIG_MARKER, "MovieBox Zero-Ad Shield", validExcluded);
+                    WritableMap res = Arguments.createMap();
+                    res.putBoolean("connected", true);
+                    res.putBoolean("adShield", true);
+                    res.putString("protocol", "MovieBox Zero-Ad Shield");
+                    promise.resolve(res);
+                    return;
+                }
+
+                if (adShieldMode || MovieBoxShieldService.isRunning()) {
+                    MovieBoxShieldService.stopShield(appCtx);
+                    adShieldMode = false;
+                    waitForVpnDown(appCtx, 1100L);
+                }
+
                 if (isOpenVpnConfigStatic(cfg)) {
                     try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                     stopWgTcpBridge();
@@ -1759,8 +1840,10 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 promise.resolve(res);
             } catch (Exception e) {
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
+                MovieBoxShieldService.stopShield(appCtx);
                 MyOpenVpnService.stopTunnel(appCtx);
                 VpnKeepAliveService.stop(appCtx);
+                adShieldMode = false;
                 promise.reject("VPN", e.getMessage() != null ? e.getMessage() : e.toString());
             } finally {
                 connectingNow = false;

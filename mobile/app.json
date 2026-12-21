@@ -14,7 +14,7 @@
     },
     "ios": {
       "bundleIdentifier": "com.example.myvpn",
-      "buildNumber": "39",
+      "buildNumber": "40",
       "supportsTablet": true,
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
@@ -24,7 +24,7 @@
     },
     "android": {
       "package": "com.example.myvpn",
-      "versionCode": 39,
+      "versionCode": 40,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0B0F19"

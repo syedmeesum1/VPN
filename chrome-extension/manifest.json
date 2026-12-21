@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "MyVPN Stealth Browser Extension",
   "short_name": "MyVPN",
-  "version": "1.0.38",
-  "description": "Personal Chrome VPN & MovieBox/Streaming AdBlocker with multi-country SOCKS5 & HTTPS relays, WebRTC leak shield, and Slow-Net stabilizer.",
+  "version": "1.0.40",
+  "description": "Personal Chrome VPN & MovieBox Zero-Ad Shield with multi-country SOCKS5 & HTTPS relays, WebRTC leak shield, and Slow-Net stabilizer.",
   "permissions": [
     "proxy",
     "storage",

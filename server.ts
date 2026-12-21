@@ -14,6 +14,7 @@ import {
   generateIosWarpConf,
   tuneOpenVpnForIosConnect,
 } from './server/iosProvisioner.ts';
+import { tryBuildSinkholeDnsWireResponse } from './server/movieboxDnsFilter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -365,8 +366,61 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'MyVPN Stealth Suite', timestamp: new Date().toISOString() });
+    res.json({ ok: true, service: 'MyVPN Stealth Suite', version: '1.0.40', timestamp: new Date().toISOString() });
   });
+
+  // RFC 8484 DNS-over-HTTPS (DoH) MovieBox Zero-Ad Sinkhole + AdGuard Upstream Forwarder
+  app.all(
+    '/dns-query',
+    express.raw({ type: ['application/dns-message', 'application/octet-stream'], limit: '2kb' }),
+    async (req, res) => {
+      try {
+        let dnsBuf: Buffer | null = null;
+        if (req.method === 'GET' && typeof req.query.dns === 'string') {
+          const b64 = req.query.dns.trim().replace(/-/g, '+').replace(/_/g, '/');
+          if (b64.length >= 16 && b64.length <= 1500 && /^[A-Za-z0-9+/=]*$/.test(b64)) {
+            dnsBuf = Buffer.from(b64, 'base64');
+          }
+        } else if (req.method === 'POST' && Buffer.isBuffer(req.body)) {
+          dnsBuf = req.body;
+        }
+
+        if (!dnsBuf || dnsBuf.length < 17 || dnsBuf.length > 1024) {
+          res.status(400).type('text/plain').send('Invalid RFC 8484 DNS query');
+          return;
+        }
+
+        const sinkholed = tryBuildSinkholeDnsWireResponse(dnsBuf);
+        if (sinkholed) {
+          res.setHeader('Content-Type', 'application/dns-message');
+          res.setHeader('Cache-Control', 'public, max-age=60');
+          res.status(200).send(sinkholed);
+          return;
+        }
+
+        const upRes = await fetch('https://dns.adguard-dns.com/dns-query', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/dns-message',
+            Accept: 'application/dns-message',
+          },
+          body: new Uint8Array(dnsBuf),
+          signal: AbortSignal.timeout(3500),
+        });
+
+        if (!upRes.ok) {
+          res.status(502).end();
+          return;
+        }
+        const ansBuf = Buffer.from(await upRes.arrayBuffer());
+        res.setHeader('Content-Type', 'application/dns-message');
+        res.setHeader('Cache-Control', 'public, max-age=60');
+        res.status(200).send(ansBuf);
+      } catch {
+        res.status(502).end();
+      }
+    }
+  );
 
   app.get('/api/client-info', (req, res) => {
     const xff = String(req.headers['x-forwarded-for'] || '');
@@ -690,7 +744,7 @@ async function startServer() {
       const relays = await getVerifiedExtensionRelays();
       res.json({
         count: relays.length,
-        version: '1.0.38',
+        version: '1.0.40',
         updatedAt: new Date().toISOString(),
         relays,
       });
@@ -723,12 +777,22 @@ async function startServer() {
   });
 
   app.get('/api/ios/dns-shield.mobileconfig', (req, res) => {
-    const mode = req.query.mode === 'cloudflare' ? 'cloudflare' : 'adblock';
-    const xml = buildAppleDnsMobileConfig(mode);
+    const rawMode = String(req.query.mode || 'adblock');
+    const mode: 'cloudflare' | 'adblock' | 'moviebox' =
+      rawMode === 'cloudflare' ? 'cloudflare' : rawMode === 'moviebox' ? 'moviebox' : 'adblock';
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .replace(/[^a-zA-Z0-9.:-]/g, '');
+    const customDoHUrl =
+      mode === 'moviebox' && host ? `https://${host}/dns-query` : undefined;
+    const xml = buildAppleDnsMobileConfig(mode, customDoHUrl);
     const filename =
-      mode === 'adblock'
-        ? 'MyVPN-iOS-AdBlocker.mobileconfig'
-        : 'MyVPN-iOS-1.1.1.1-Shield.mobileconfig';
+      mode === 'moviebox'
+        ? 'MyVPN-iOS-MovieBox-ZeroAd.mobileconfig'
+        : mode === 'adblock'
+          ? 'MyVPN-iOS-AdBlocker.mobileconfig'
+          : 'MyVPN-iOS-1.1.1.1-Shield.mobileconfig';
     res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(xml);

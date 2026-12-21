@@ -26,22 +26,32 @@ export const IOS_WARP_PRESETS: IosWarpPreset[] = [
   },
 ];
 
-export function buildAppleDnsMobileConfig(mode: 'cloudflare' | 'adblock' = 'cloudflare'): string {
-  const isAdblock = mode === 'adblock';
-  const serverUrl = isAdblock
-    ? 'https://dns.adguard-dns.com/dns-query'
-    : 'https://cloudflare-dns.com/dns-query';
+export function buildAppleDnsMobileConfig(
+  mode: 'cloudflare' | 'adblock' | 'moviebox' = 'cloudflare',
+  customDoHUrl?: string
+): string {
+  const isMovieBox = mode === 'moviebox' && Boolean(customDoHUrl);
+  const isAdblock = mode === 'adblock' || mode === 'moviebox';
+  const serverUrl = isMovieBox
+    ? String(customDoHUrl)
+    : isAdblock
+      ? 'https://dns.adguard-dns.com/dns-query'
+      : 'https://cloudflare-dns.com/dns-query';
   const ipv4A = isAdblock ? '94.140.14.14' : '1.1.1.1';
   const ipv4B = isAdblock ? '94.140.15.15' : '1.0.0.1';
   const ipv6A = isAdblock ? '2a10:50c0::ad1:ff' : '2606:4700:4700::1111';
   const ipv6B = isAdblock ? '2a10:50c0::ad2:ff' : '2606:4700:4700::1001';
-  const title = isAdblock
-    ? 'MyVPN iOS Encrypted DNS + AdBlock Shield'
-    : 'MyVPN iOS 1.1.1.1 Encrypted DNS Shield';
+  const title = isMovieBox
+    ? 'MyVPN iOS MovieBox Zero-Ad DoH Shield'
+    : isAdblock
+      ? 'MyVPN iOS Encrypted DNS + AdBlock Shield'
+      : 'MyVPN iOS 1.1.1.1 Encrypted DNS Shield';
   const payloadUuid = '7A9F4B1E-6C20-4B8E-9D31-8F52E104C9A1';
-  const dnsUuid = isAdblock
-    ? '3D82B6C4-1E59-4A72-B901-6C4E2F18A7D2'
-    : '2C71A5B3-0D48-4F61-A890-5B3D1E07F6C1';
+  const dnsUuid = isMovieBox
+    ? '4E93C7D5-2F60-4B83-A012-7D5F3E29B8E3'
+    : isAdblock
+      ? '3D82B6C4-1E59-4A72-B901-6C4E2F18A7D2'
+      : '2C71A5B3-0D48-4F61-A890-5B3D1E07F6C1';
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
