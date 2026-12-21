@@ -445,7 +445,7 @@ export function App() {
                   MyVPN Personal Tunnel
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
-                  {release?.tagName || 'v1.0.38'} · {Math.max(countryCount, 9)} Countries · MovieBox AdBlocker ON
+                  {release?.tagName || 'v1.0.39'} · {Math.max(countryCount, 9)} Countries · Stealth Anti-VPN Detection
                 </p>
               </div>
               <span
@@ -1244,7 +1244,7 @@ export function App() {
                   </div>
 
                   <p className="text-sm text-slate-400 leading-relaxed">
-                    Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with sub-3s parallel tunnel connect, embedded US / Europe / Asia servers, Slow-Net MTU 1360 stabilizer, and in-app auto-updater.
+                    Native Android Mobile App (<code className="text-slate-200">/mobile</code>) with MovieBox &amp; Banking Anti-VPN Detection stealth bypass, Zero-VPN Private DNS AdBlocker, Slow-Net MTU 1360 stabilizer, and in-app auto-updater.
                   </p>
 
                   <div className="py-4 flex flex-col items-center border-t border-b border-[#222F48]">

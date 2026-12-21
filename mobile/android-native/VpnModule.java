@@ -1,6 +1,8 @@
 package com.example.myvpn;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
@@ -166,12 +168,13 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
         connectingNow = true;
         try {
+            List<String> savedExcluded = filterInstalledPackagesStatic(appCtx, VpnKeepAliveService.getSavedExcludedApps(appCtx));
             if (isOpenVpnConfigStatic(savedCfg)) {
                 try { getBackend(appCtx).setState(sharedTunnel, Tunnel.State.DOWN, null); } catch (Exception ignored) {}
                 stopWgTcpBridge();
                 ovpnMode = true;
                 boolean useAdblock = savedCfg.contains("94.140.14.14");
-                MyOpenVpnService.startTunnel(appCtx, ensureOvpnDnsStatic(savedCfg), Collections.emptyList(), useAdblock);
+                MyOpenVpnService.startTunnel(appCtx, ensureOvpnDnsStatic(savedCfg), savedExcluded, useAdblock);
                 return;
             }
 
@@ -181,7 +184,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                 ovpnMode = false;
             }
             stopWgTcpBridge();
-            String finalCfg = normalizeWgConfigStatic(savedCfg, isWarpConfig(savedCfg));
+            String finalCfg = normalizeWgConfigStatic(injectWgExcludedAppsStatic(savedCfg, savedExcluded), isWarpConfig(savedCfg));
             BridgeTarget bt = parseBridgeTargetStatic(finalCfg);
             if (bt != null) {
                 int lPort = startWgTcpBridge(bt);
@@ -245,6 +248,62 @@ public class VpnModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void getPrivateDnsStatus(Promise promise) {
+        WritableMap map = Arguments.createMap();
+        try {
+            ReactApplicationContext ctx = getReactApplicationContext();
+            String mode = Settings.Global.getString(ctx.getContentResolver(), "private_dns_mode");
+            String host = Settings.Global.getString(ctx.getContentResolver(), "private_dns_specifier");
+            String safeMode = mode != null ? mode.trim() : "opportunistic";
+            String safeHost = host != null ? host.trim() : "";
+            boolean adguardOn = "hostname".equalsIgnoreCase(safeMode)
+                && safeHost.toLowerCase().contains("adguard");
+            map.putString("mode", safeMode);
+            map.putString("hostname", safeHost);
+            map.putBoolean("isAdguardActive", adguardOn);
+        } catch (Exception e) {
+            map.putString("mode", "unknown");
+            map.putString("hostname", "");
+            map.putBoolean("isAdguardActive", false);
+        }
+        promise.resolve(map);
+    }
+
+    @ReactMethod
+    public void openPrivateDnsSettings(Promise promise) {
+        ReactApplicationContext ctx = getReactApplicationContext();
+        String[] actions = new String[]{
+            Settings.ACTION_WIRELESS_SETTINGS,
+            "android.settings.NETWORK_OPERATOR_SETTINGS",
+            Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
+            try {
+                Intent intent = new Intent(action);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                promise.resolve(true);
+                return;
+            } catch (Exception ignored) {}
+        }
+        promise.resolve(false);
+    }
+
+    @ReactMethod
+    public void copyToClipboard(String text, Promise promise) {
+        try {
+            ReactApplicationContext ctx = getReactApplicationContext();
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("MyVPN", text != null ? text : ""));
+                promise.resolve(true);
+                return;
+            }
+        } catch (Exception ignored) {}
+        promise.resolve(false);
+    }
+
+    @ReactMethod
     public void isBatteryOptimized(Promise promise) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -287,6 +346,26 @@ public class VpnModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private static String classifyVpnSensitiveApp(String pkg, String label) {
+        String hay = ((pkg != null ? pkg : "") + " " + (label != null ? label : "")).toLowerCase();
+        if (hay.contains("moviebox") || hay.contains("movie box") || hay.contains("mbox")
+                || hay.contains("showbox") || hay.contains("febbox") || hay.contains("onstream")
+                || hay.contains("hdobox") || hay.contains("hdo box") || hay.contains("pikashow")
+                || hay.contains("loklok") || hay.contains("castle")) {
+            return "moviebox";
+        }
+        if (hay.contains("jazzcash") || hay.contains("easypaisa") || hay.contains("sadapay")
+                || hay.contains("nayapay") || hay.contains("meezan") || hay.contains("hbl")
+                || hay.contains("ubldigital") || hay.contains("alfalah") || hay.contains("mcb")
+                || hay.contains("faysal") || hay.contains("askari") || hay.contains("alliedbank")
+                || hay.contains("raast") || hay.contains("zindigi") || hay.contains("upaisa")
+                || hay.contains("konnect") || hay.contains("banking") || hay.contains("paypal")
+                || hay.contains("netflix") || hay.contains("primevideo") || hay.contains("disney")) {
+            return "banking";
+        }
+        return "other";
+    }
+
     @ReactMethod
     public void getInstalledApps(Promise promise) {
         new Thread(() -> {
@@ -303,12 +382,20 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     String pkg = ri.activityInfo.packageName;
                     if (pkg == null || pkg.equals(selfPkg) || !seen.add(pkg)) continue;
                     String label = ri.loadLabel(pm).toString();
+                    String cat = classifyVpnSensitiveApp(pkg, label);
                     WritableMap m = Arguments.createMap();
                     m.putString("packageName", pkg);
                     m.putString("label", label);
+                    m.putString("category", cat);
+                    m.putBoolean("vpnSensitive", !"other".equals(cat));
                     items.add(m);
                 }
-                Collections.sort(items, (a, b) -> a.getString("label").compareToIgnoreCase(b.getString("label")));
+                Collections.sort(items, (a, b) -> {
+                    boolean sa = a.getBoolean("vpnSensitive");
+                    boolean sb = b.getBoolean("vpnSensitive");
+                    if (sa != sb) return sa ? -1 : 1;
+                    return a.getString("label").compareToIgnoreCase(b.getString("label"));
+                });
                 WritableArray arr = Arguments.createArray();
                 for (WritableMap m : items) arr.pushMap(m);
                 promise.resolve(arr);
@@ -1339,7 +1426,27 @@ public class VpnModule extends ReactContextBaseJavaModule {
         return t;
     }
 
-    private String injectWgExcludedApps(String cfg, List<String> excluded) {
+    private static List<String> filterInstalledPackagesStatic(Context ctx, List<String> pkgs) {
+        List<String> valid = new ArrayList<>();
+        if (pkgs == null || pkgs.isEmpty() || ctx == null) return valid;
+        PackageManager pm = ctx.getPackageManager();
+        String selfPkg = ctx.getPackageName();
+        Set<String> seen = new HashSet<>();
+        for (String raw : pkgs) {
+            if (raw == null) continue;
+            String pkg = raw.trim();
+            if (pkg.isEmpty() || pkg.equals(selfPkg) || !seen.add(pkg)) continue;
+            try {
+                pm.getApplicationInfo(pkg, 0);
+                valid.add(pkg);
+            } catch (Exception ignored) {
+                // Skip uninstalled packages so WireGuard GoBackend never throws NameNotFoundException
+            }
+        }
+        return valid;
+    }
+
+    private static String injectWgExcludedAppsStatic(String cfg, List<String> excluded) {
         if (excluded == null || excluded.isEmpty()) return cfg;
         String joined = String.join(", ", excluded);
         if (cfg.matches("(?is).*ExcludedApplications\\s*=.*")) {
@@ -1488,6 +1595,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
     private void startTunnel(String cfg, List<String> excluded, Promise promise) {
         new Thread(() -> {
             Context appCtx = getReactApplicationContext().getApplicationContext();
+            List<String> validExcluded = filterInstalledPackagesStatic(appCtx, excluded);
             connectingNow = true;
             try {
                 if (isOpenVpnConfigStatic(cfg)) {
@@ -1507,7 +1615,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     ovpnMode = true;
                     ovpnBaseRx = Math.max(0L, TrafficStats.getTotalRxBytes());
                     ovpnBaseTx = Math.max(0L, TrafficStats.getTotalTxBytes());
-                    MyOpenVpnService.startTunnel(appCtx, preparedOvpn, excluded, useAdblockDns);
+                    MyOpenVpnService.startTunnel(appCtx, preparedOvpn, validExcluded, useAdblockDns);
 
                     boolean tunUp = false;
                     long ovpnWaitMs = slowLink ? 10800L : 6800L;
@@ -1530,7 +1638,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
 
                     long verifyWaitMs = slowLink ? 6200L : 3800L;
                     if (tunUp && verifyTunnelInternet(appCtx, verifyWaitMs, slowLink)) {
-                        VpnKeepAliveService.saveTunnelState(appCtx, cfg, "Stealth OpenVPN TCP");
+                        VpnKeepAliveService.saveTunnelState(appCtx, cfg, "Stealth OpenVPN TCP", validExcluded);
                         WritableMap res = Arguments.createMap();
                         res.putBoolean("connected", true);
                         res.putString("protocol", "Stealth TCP");
@@ -1579,7 +1687,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     }
                 }
 
-                String baseWgCfg = normalizeWgConfigStatic(injectWgExcludedApps(workingInputCfg, excluded), isWarp);
+                String baseWgCfg = normalizeWgConfigStatic(injectWgExcludedAppsStatic(workingInputCfg, validExcluded), isWarp);
                 String activeWgCfg = baseWgCfg;
                 if (bt != null) {
                     int lPort = startWgTcpBridge(bt);
@@ -1641,7 +1749,7 @@ public class VpnModule extends ReactContextBaseJavaModule {
                     return;
                 }
 
-                VpnKeepAliveService.saveTunnelState(appCtx, verifiedCfg, protoLabel);
+                VpnKeepAliveService.saveTunnelState(appCtx, verifiedCfg, protoLabel, validExcluded);
                 WritableMap res = Arguments.createMap();
                 res.putBoolean("connected", true);
                 res.putString("protocol", protoLabel);

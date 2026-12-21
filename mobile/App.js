@@ -43,6 +43,7 @@ const SLOW_NET_MODE_KEY = 'myvpn_slow_net_stabilizer_v1';
 const TCP443_MIGRATION_KEY = 'myvpn_tcp443_default_v33';
 const GLOBAL_MIGRATION_KEY = 'myvpn_global_servers_v37';
 const ADBLOCK_DEFAULT_MIGRATION_KEY = 'myvpn_adblock_moviebox_v38';
+const STEALTH_BYPASS_AUTO_KEY = 'myvpn_stealth_bypass_v39';
 const RISEUP_CERT_CACHE_KEY = 'myvpn_riseup_cert_v1';
 
 const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO']);
@@ -363,12 +364,19 @@ export default function App() {
   const [updating, setUpdating] = useState(false);
   const [updatePct, setUpdatePct] = useState(0);
 
-  // Split Tunneling & QR Scanner
+  // Anti-VPN Detection (Stealth Bypass), Private DNS & QR Scanner
   const [excludedApps, setExcludedApps] = useState([]);
+  const excludedAppsRef = useRef([]);
+  const splitDirtyRef = useRef(false);
   const [splitVisible, setSplitVisible] = useState(false);
   const [installedApps, setInstalledApps] = useState([]);
   const [appSearch, setAppSearch] = useState('');
   const [loadingApps, setLoadingApps] = useState(false);
+  const [privateDnsInfo, setPrivateDnsInfo] = useState({
+    mode: '',
+    hostname: '',
+    isAdguardActive: false,
+  });
   const [qrVisible, setQrVisible] = useState(false);
   const [batteryOptimized, setBatteryOptimized] = useState(false);
   const [camPerm, requestCamPerm] = useCameraPermissions();
@@ -416,7 +424,39 @@ export default function App() {
         const cm = await AsyncStorage.getItem(CONN_MODE_KEY);
         if (cm === 'smart' || cm === 'stealth' || cm === 'warp') setConnMode(cm);
         const ex = await AsyncStorage.getItem(EXCLUDED_APPS_KEY);
-        if (ex) setExcludedApps(JSON.parse(ex));
+        let initialExcluded = [];
+        if (ex) {
+          try {
+            initialExcluded = JSON.parse(ex) || [];
+          } catch {
+            initialExcluded = [];
+          }
+          setExcludedApps(initialExcluded);
+          excludedAppsRef.current = initialExcluded;
+        }
+
+        // Auto-detect MovieBox & Banking/strict apps once on v39 so VPN is hidden from them immediately
+        const stealthMigrated = await AsyncStorage.getItem(STEALTH_BYPASS_AUTO_KEY);
+        if (!stealthMigrated && VpnModule?.getInstalledApps) {
+          try {
+            const appList = (await VpnModule.getInstalledApps()) || [];
+            setInstalledApps(appList);
+            const detected = appList
+              .filter((a) => a?.vpnSensitive && a?.packageName)
+              .map((a) => a.packageName);
+            if (detected.length > 0) {
+              const mergedEx = Array.from(new Set([...initialExcluded, ...detected]));
+              setExcludedApps(mergedEx);
+              excludedAppsRef.current = mergedEx;
+              await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(mergedEx));
+            }
+            await AsyncStorage.setItem(STEALTH_BYPASS_AUTO_KEY, '1');
+          } catch {
+            // ignore auto-scan failure
+          }
+        }
+
+        refreshPrivateDnsStatus();
 
         let isUp = false;
         if (VpnModule) {
@@ -546,6 +586,7 @@ export default function App() {
       appStateRef.current = nextState;
       if (nextState === 'active') {
         checkForUpdates();
+        refreshPrivateDnsStatus();
         if (VpnModule?.isBatteryOptimized) {
           try {
             setBatteryOptimized(Boolean(await VpnModule.isBatteryOptimized()));
@@ -598,7 +639,10 @@ export default function App() {
             setBusy(true);
             setSubstatus('Network changed — restoring encrypted tunnel...');
             try {
-              await VpnModule.connect(applyDnsToConfig(activeProfile.config, dnsMode), excludedApps);
+              await VpnModule.connect(
+                applyDnsToConfig(activeProfile.config, dnsModeRef.current || dnsMode),
+                excludedAppsRef.current || excludedApps
+              );
               const after = await VpnModule.status();
               if (after === 'UP') {
                 downCountRef.current = 0;
@@ -653,6 +697,48 @@ export default function App() {
     await AsyncStorage.setItem(CONN_MODE_KEY, nextMode);
   }
 
+  async function refreshPrivateDnsStatus() {
+    if (!VpnModule?.getPrivateDnsStatus) return;
+    try {
+      const info = await VpnModule.getPrivateDnsStatus();
+      if (info) {
+        setPrivateDnsInfo({
+          mode: info.mode || '',
+          hostname: info.hostname || '',
+          isAdguardActive: Boolean(info.isAdguardActive),
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function setupZeroVpnPrivateDns() {
+    const adguardHost = 'dns.adguard-dns.com';
+    try {
+      if (VpnModule?.copyToClipboard) {
+        await VpnModule.copyToClipboard(adguardHost);
+      }
+    } catch {
+      // ignore clipboard error
+    }
+    Alert.alert(
+      'Zero-VPN MovieBox AdBlocker',
+      `Copied "${adguardHost}" to clipboard!\n\n1. Android Settings open hone par "Private DNS" kholein.\n2. "Private DNS provider hostname" select karein.\n3. Paste karein: dns.adguard-dns.com → Save.\n\nIs se MovieBox me bina VPN detect hue bhi ads block ho jayenge!`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Open Settings',
+          onPress: () => {
+            if (VpnModule?.openPrivateDnsSettings) {
+              VpnModule.openPrivateDnsSettings();
+            }
+          },
+        },
+      ]
+    );
+  }
+
   async function toggleAdBlocker(forceEnabled = null) {
     const next =
       typeof forceEnabled === 'boolean'
@@ -666,7 +752,7 @@ export default function App() {
     dnsModeRef.current = next;
     await AsyncStorage.setItem(DNS_MODE_KEY, next);
     if (connected && activeProfile && !busyRef.current) {
-      await connectWithEngine(activeProfile, connMode, next);
+      await connectWithEngine(activeProfile, connMode, next, excludedAppsRef.current);
     }
   }
 
@@ -1239,13 +1325,19 @@ export default function App() {
     return { candidates: ordered, updatedList: current };
   }
 
-  async function connectWithEngine(targetOverride = null, modeOverride = null, dnsOverride = null) {
+  async function connectWithEngine(
+    targetOverride = null,
+    modeOverride = null,
+    dnsOverride = null,
+    excludedOverride = null
+  ) {
     if (!VpnModule) {
       Alert.alert('Error', 'Native VPN module is not available in Expo Go. Install the APK.');
       return;
     }
     const effectiveMode = modeOverride || connMode;
     const effectiveDns = dnsOverride || dnsModeRef.current || dnsMode;
+    const effectiveExcluded = excludedOverride || excludedAppsRef.current || excludedApps;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -1280,7 +1372,10 @@ export default function App() {
             : `Trying faster server #${i + 1} (${cand.name})...`
         );
         try {
-          connectRes = await VpnModule.connect(applyDnsToConfig(cand.config, effectiveDns), excludedApps);
+          connectRes = await VpnModule.connect(
+            applyDnsToConfig(cand.config, effectiveDns),
+            effectiveExcluded
+          );
           connectedProfile = cand;
           break;
         } catch (e) {
@@ -1302,7 +1397,10 @@ export default function App() {
           for (let j = 0; j < Math.min(5, freshVg.length); j++) {
             setSubstatus(`Verifying YouTube on server #${j + 1} (${freshVg[j].name})...`);
             try {
-              connectRes = await VpnModule.connect(applyDnsToConfig(freshVg[j].config, effectiveDns), excludedApps);
+              connectRes = await VpnModule.connect(
+                applyDnsToConfig(freshVg[j].config, effectiveDns),
+                effectiveExcluded
+              );
               connectedProfile = freshVg[j];
               break;
             } catch (e2) {
@@ -1482,7 +1580,9 @@ export default function App() {
   }
 
   async function openSplitTunnel() {
+    splitDirtyRef.current = false;
     setSplitVisible(true);
+    refreshPrivateDnsStatus();
     if (installedApps.length > 0 || !VpnModule?.getInstalledApps) return;
     setLoadingApps(true);
     try {
@@ -1496,16 +1596,59 @@ export default function App() {
   }
 
   async function toggleExcludedApp(pkg) {
-    const next = excludedApps.includes(pkg)
-      ? excludedApps.filter((p) => p !== pkg)
-      : [...excludedApps, pkg];
+    const curr = excludedAppsRef.current || excludedApps;
+    const next = curr.includes(pkg) ? curr.filter((p) => p !== pkg) : [...curr, pkg];
     setExcludedApps(next);
+    excludedAppsRef.current = next;
+    splitDirtyRef.current = true;
     await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(next));
+  }
+
+  async function autoSelectStealthApps() {
+    if (!VpnModule?.getInstalledApps) return;
+    setLoadingApps(true);
+    try {
+      const list = installedApps.length > 0 ? installedApps : (await VpnModule.getInstalledApps()) || [];
+      setInstalledApps(list);
+      const detected = list.filter((a) => a?.vpnSensitive && a?.packageName).map((a) => a.packageName);
+      if (detected.length === 0) {
+        Alert.alert(
+          'Manual Selection',
+          'MovieBox ya banking app auto-match nahi hui — neeche search box me app ka naam likh kar ON kar dein.'
+        );
+        return;
+      }
+      const next = Array.from(new Set([...(excludedAppsRef.current || excludedApps), ...detected]));
+      setExcludedApps(next);
+      excludedAppsRef.current = next;
+      splitDirtyRef.current = true;
+      await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify(next));
+      Alert.alert(
+        'Anti-VPN Stealth Updated',
+        `${detected.length} MovieBox / Banking app(s) auto-selected! Done dabane par VPN in apps me detect nahi hoga.`
+      );
+    } catch (err) {
+      Alert.alert('Scan Error', err?.message || String(err));
+    } finally {
+      setLoadingApps(false);
+    }
   }
 
   async function resetExcludedApps() {
     setExcludedApps([]);
+    excludedAppsRef.current = [];
+    splitDirtyRef.current = true;
     await AsyncStorage.setItem(EXCLUDED_APPS_KEY, JSON.stringify([]));
+  }
+
+  async function closeSplitTunnelAndApply() {
+    setSplitVisible(false);
+    if (splitDirtyRef.current) {
+      splitDirtyRef.current = false;
+      if (connected && activeProfile && !busyRef.current) {
+        await connectWithEngine(activeProfile, connMode, dnsModeRef.current, excludedAppsRef.current);
+      }
+    }
   }
 
   async function openQrScanner() {
@@ -1659,24 +1802,6 @@ export default function App() {
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.responsiveShell}>
-            {excludedApps.length > 0 && (
-              <TouchableOpacity
-                style={[styles.alertBanner, { borderColor: COLORS.amber, backgroundColor: 'rgba(251,191,36,0.10)' }]}
-                onPress={resetExcludedApps}
-                activeOpacity={0.8}
-              >
-                <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
-                  <Text style={[styles.alertTitle, { color: COLORS.amber }]}>
-                    ⚠️ {excludedApps.length} App(s) Bypassing VPN (Split Tunnel)
-                  </Text>
-                  <Text style={styles.alertSub}>
-                    Tap here to reset so YouTube, Telegram &amp; ALL apps use VPN
-                  </Text>
-                </View>
-                <Text style={{ color: COLORS.amber, fontWeight: '800', fontSize: 12, flexShrink: 0 }}>Reset ›</Text>
-              </TouchableOpacity>
-            )}
-
             {/* Smart Protocol Segmented Selector */}
             <View style={styles.modeWrap}>
               <View style={styles.modeTrack}>
@@ -1889,6 +2014,36 @@ export default function App() {
                 thumbColor="#fff"
               />
             </View>
+
+            {/* 1-Tap Anti-VPN Detection Stealth Bypass Card (MovieBox & Banking/Other Apps) */}
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                {
+                  marginBottom: 10,
+                  paddingVertical: 11,
+                  paddingHorizontal: isCompact ? 12 : 14,
+                  borderColor: excludedApps.length > 0 ? 'rgba(0,210,180,0.38)' : COLORS.border,
+                },
+              ]}
+              onPress={openSplitTunnel}
+              activeOpacity={0.82}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName} numberOfLines={1}>
+                  🕵️ Hide VPN in MovieBox &amp; Apps
+                </Text>
+                <Text style={styles.serverMeta} numberOfLines={2}>
+                  {excludedApps.length > 0
+                    ? `${excludedApps.length} app(s) hidden from VPN detection${privateDnsInfo.isAdguardActive ? ' • Private DNS AdBlock ON' : ' • Tap to manage apps'}`
+                    : 'Tap to hide VPN from MovieBox, JazzCash, EasyPaisa & other apps'}
+                </Text>
+              </View>
+              <Text style={styles.switchText}>
+                {excludedApps.length > 0 ? `${excludedApps.length} Apps ›` : 'Setup ›'}
+              </Text>
+            </TouchableOpacity>
 
             {/* Live App Unblock & Latency Verification Strip */}
             <View style={[styles.card, { marginBottom: 10, paddingVertical: 11, paddingHorizontal: isCompact ? 11 : 14 }]}>
@@ -2256,14 +2411,46 @@ export default function App() {
               activeOpacity={0.8}
             >
               <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
-                <Text style={styles.serverName}>Split Tunneling (Per-App Bypass)</Text>
+                <Text style={styles.serverName}>Hide VPN from MovieBox &amp; Apps (Anti-Detection)</Text>
                 <Text style={styles.serverMeta}>
                   {excludedApps.length === 0
-                    ? 'All apps protected (YouTube, Telegram, Chrome & all apps use VPN)'
-                    : `${excludedApps.length} app(s) excluded from VPN`}
+                    ? 'Select MovieBox, Banking or other apps so they never detect VPN'
+                    : `${excludedApps.length} app(s) stealth-bypassed (zero VPN detection in selected apps)`}
                 </Text>
               </View>
               <Text style={styles.switchText}>Manage ›</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.card,
+                styles.rowBetween,
+                {
+                  marginBottom: 10,
+                  borderColor: privateDnsInfo.isAdguardActive ? 'rgba(52,211,153,0.45)' : COLORS.border,
+                },
+              ]}
+              onPress={setupZeroVpnPrivateDns}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                <Text style={styles.serverName}>Zero-VPN MovieBox AdBlocker (Private DNS)</Text>
+                <Text style={styles.serverMeta}>
+                  {privateDnsInfo.isAdguardActive
+                    ? `Active ✓ (${privateDnsInfo.hostname}) — blocks MovieBox ads with 0% VPN detection`
+                    : '1-Tap copy dns.adguard-dns.com so MovieBox has zero ads even while bypassed'}
+                </Text>
+              </View>
+              <Text
+                style={{
+                  color: privateDnsInfo.isAdguardActive ? COLORS.green : COLORS.accent,
+                  fontWeight: '700',
+                  fontSize: 12,
+                  flexShrink: 0,
+                }}
+              >
+                {privateDnsInfo.isAdguardActive ? 'Active ✓' : 'Setup ›'}
+              </Text>
             </TouchableOpacity>
 
             <View style={[styles.card, styles.rowBetween, { marginBottom: 10 }]}>
@@ -2463,38 +2650,73 @@ export default function App() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* Split Tunneling Modal */}
-      <Modal visible={splitVisible} transparent animationType="slide">
+      {/* Anti-VPN Detection & Per-App Stealth Bypass Modal */}
+      <Modal visible={splitVisible} transparent animationType="slide" onRequestClose={closeSplitTunnelAndApply}>
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalBackdrop}
         >
-          <View style={[styles.modal, { width: '100%', maxWidth: 480, alignSelf: 'center', maxHeight: '86%' }]}>
+          <View style={[styles.modal, { width: '100%', maxWidth: 480, alignSelf: 'center', maxHeight: '88%' }]}>
             <View style={[styles.rowBetween, { marginBottom: 8 }]}>
-              <Text style={styles.pageTitle}>Split Tunneling</Text>
+              <Text style={styles.pageTitle}>Hide VPN from Apps</Text>
               <TouchableOpacity
-                onPress={() => setSplitVisible(false)}
+                onPress={closeSplitTunnelAndApply}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               >
-                <Text style={{ color: COLORS.accent, fontWeight: '700' }}>Done</Text>
+                <Text style={{ color: COLORS.accent, fontWeight: '800', fontSize: 14 }}>Apply &amp; Done</Text>
               </TouchableOpacity>
             </View>
-            <Text style={[styles.serverMeta, { marginBottom: 8, lineHeight: 17 }]}>
-              Default me YouTube, Telegram, Chrome aur SARI apps VPN pe chalti hain. Yahan sirf wo apps ON karein jinhe VPN se BAHAR rakhna ho (jaise Banking / JazzCash / EasyPaisa).
+            <Text style={[styles.serverMeta, { marginBottom: 10, lineHeight: 17 }]}>
+              Jis app ko ON karenge (jaise MovieBox, JazzCash, EasyPaisa ya koi bhi app), us me VPN bilkul detect nahi hoga jab ke baqi phone par VPN chalta rahega.
             </Text>
+
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
+              <TouchableOpacity
+                style={[styles.btnPrimarySm, { flex: 1, paddingVertical: 9 }]}
+                onPress={autoSelectStealthApps}
+                activeOpacity={0.85}
+              >
+                <Text style={[styles.btnPrimaryTextSm, { textAlign: 'center' }]} numberOfLines={1}>
+                  ✨ Auto-Select MovieBox &amp; Banks
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.btnSecondarySm,
+                  {
+                    paddingVertical: 9,
+                    borderColor: privateDnsInfo.isAdguardActive ? COLORS.green : COLORS.accent,
+                  },
+                ]}
+                onPress={setupZeroVpnPrivateDns}
+                activeOpacity={0.85}
+              >
+                <Text
+                  style={{
+                    color: privateDnsInfo.isAdguardActive ? COLORS.green : COLORS.accent,
+                    fontWeight: '700',
+                    fontSize: 11.5,
+                  }}
+                  numberOfLines={1}
+                >
+                  {privateDnsInfo.isAdguardActive ? '✓ Private DNS' : '🛡️ AdBlock DNS'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
             {excludedApps.length > 0 && (
               <TouchableOpacity
-                style={[styles.btnSecondarySm, { marginBottom: 10, borderColor: COLORS.accent, paddingVertical: 9 }]}
+                style={[styles.btnSecondarySm, { marginBottom: 10, paddingVertical: 8 }]}
                 onPress={resetExcludedApps}
               >
-                <Text style={{ color: COLORS.accent, fontWeight: '700', fontSize: 12, textAlign: 'center' }}>
-                  ✓ Reset: Sab Apps VPN Pe Chalayein ({excludedApps.length} excluded)
+                <Text style={{ color: COLORS.muted, fontWeight: '700', fontSize: 11.5, textAlign: 'center' }}>
+                  Reset All ({excludedApps.length} hidden from VPN)
                 </Text>
               </TouchableOpacity>
             )}
             <TextInput
               style={[styles.input, { marginTop: 0, marginBottom: 10 }]}
-              placeholder="Search installed apps..."
+              placeholder="Search MovieBox, Banking, Games, or any app..."
               placeholderTextColor={COLORS.muted}
               value={appSearch}
               onChangeText={setAppSearch}
@@ -2512,6 +2734,12 @@ export default function App() {
                 keyboardShouldPersistTaps="handled"
                 renderItem={({ item }) => {
                   const bypassed = excludedApps.includes(item.packageName);
+                  const badge =
+                    item.category === 'moviebox'
+                      ? 'MovieBox / Stream'
+                      : item.category === 'banking'
+                        ? 'Strict / Bank'
+                        : null;
                   return (
                     <View
                       style={[
@@ -2520,10 +2748,18 @@ export default function App() {
                       ]}
                     >
                       <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
-                        <Text style={{ color: COLORS.text, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
-                          {item.label}
-                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={{ color: COLORS.text, fontSize: 13.5, fontWeight: '600', flexShrink: 1 }} numberOfLines={1}>
+                            {item.label}
+                          </Text>
+                          {badge && (
+                            <Text style={[styles.protoTag, { fontSize: 9.5, paddingVertical: 2 }]}>
+                              {badge}
+                            </Text>
+                          )}
+                        </View>
                         <Text style={{ color: COLORS.muted, fontSize: 11 }} numberOfLines={1}>
+                          {bypassed ? 'VPN Hidden (Stealth Direct) • ' : ''}
                           {item.packageName}
                         </Text>
                       </View>

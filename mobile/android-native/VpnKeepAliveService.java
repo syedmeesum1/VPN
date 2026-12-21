@@ -31,6 +31,7 @@ public class VpnKeepAliveService extends Service {
     private static final String KEY_SHOULD_RUN = "should_run";
     private static final String KEY_CONFIG = "saved_config";
     private static final String KEY_PROTO = "saved_proto";
+    private static final String KEY_EXCLUDED = "saved_excluded_apps";
 
     private static final String CHANNEL_ID = "myvpn_tunnel_channel";
     private static final int NOTIF_ID = 44301;
@@ -90,14 +91,43 @@ public class VpnKeepAliveService extends Service {
     };
 
     public static void saveTunnelState(Context context, String rawConfig, String protocolLabel) {
+        saveTunnelState(context, rawConfig, protocolLabel, null);
+    }
+
+    public static void saveTunnelState(Context context, String rawConfig, String protocolLabel, java.util.List<String> excludedApps) {
         try {
+            StringBuilder exSb = new StringBuilder();
+            if (excludedApps != null) {
+                for (String pkg : excludedApps) {
+                    if (pkg != null && !pkg.trim().isEmpty()) {
+                        if (exSb.length() > 0) exSb.append(",");
+                        exSb.append(pkg.trim());
+                    }
+                }
+            }
             SharedPreferences sp = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             sp.edit()
                 .putBoolean(KEY_SHOULD_RUN, true)
                 .putString(KEY_CONFIG, rawConfig != null ? rawConfig : "")
                 .putString(KEY_PROTO, protocolLabel != null ? protocolLabel : "Encrypted Tunnel")
+                .putString(KEY_EXCLUDED, exSb.toString())
                 .apply();
         } catch (Exception ignored) {}
+    }
+
+    public static java.util.List<String> getSavedExcludedApps(Context context) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            SharedPreferences sp = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = sp.getString(KEY_EXCLUDED, "");
+            if (raw != null && !raw.trim().isEmpty()) {
+                for (String part : raw.split(",")) {
+                    String p = part.trim();
+                    if (!p.isEmpty()) out.add(p);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
     }
 
     public static void clearTunnelState(Context context) {
