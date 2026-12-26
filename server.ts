@@ -366,7 +366,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'MyVPN Stealth Suite', version: '1.0.41', timestamp: new Date().toISOString() });
+    res.json({ ok: true, service: 'MyVPN Stealth Suite', version: '1.0.42', timestamp: new Date().toISOString() });
   });
 
   // RFC 8484 DNS-over-HTTPS (DoH) MovieBox Zero-Ad Sinkhole + AdGuard Upstream Forwarder
@@ -744,7 +744,7 @@ async function startServer() {
       const relays = await getVerifiedExtensionRelays();
       res.json({
         count: relays.length,
-        version: '1.0.41',
+        version: '1.0.42',
         updatedAt: new Date().toISOString(),
         relays,
       });

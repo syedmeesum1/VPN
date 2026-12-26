@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "MyVPN Stealth Browser Extension",
   "short_name": "MyVPN",
-  "version": "1.0.41",
+  "version": "1.0.42",
   "description": "Personal Chrome VPN & MovieBox Zero-Ad Shield with multi-country SOCKS5 & HTTPS relays, WebRTC leak shield, and Slow-Net stabilizer.",
   "permissions": [
     "proxy",

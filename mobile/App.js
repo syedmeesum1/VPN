@@ -73,10 +73,10 @@ const COLORS = {
 };
 
 const MODE_OPTIONS = [
-  { id: 'adshield', label: '🎬 AdFree', hint: 'MovieBox Zero-Ad Shield — blocks MovieBox own ad servers at full speed (no foreign IP!)' },
-  { id: 'smart', label: '⚡ Smart', hint: 'Stealth HTTPS TCP-443 first — unblocks YouTube, Telegram & all sites on SIM/Wi-Fi' },
-  { id: 'stealth', label: '🛡 TCP-443', hint: 'Encrypted TCP Port 443 for Telegram, WhatsApp, Social & 18+ sites' },
-  { id: 'warp', label: '🚀 WARP+', hint: 'Cloudflare Dual-Stack MTU 1280 (auto-switches to TCP-443 if UDP blocked)' },
+  { id: 'adshield', label: 'AdFree', hint: 'MovieBox Zero-Ad Shield · Blocks in-app ads at full local speed' },
+  { id: 'smart', label: 'Smart', hint: 'Auto HTTPS 443 · Unblocks YouTube, Telegram & sites on Wi-Fi/4G' },
+  { id: 'stealth', label: 'TCP-443', hint: 'Encrypted TCP port 443 for strict carrier & Wi-Fi firewalls' },
+  { id: 'warp', label: 'WARP+', hint: 'Cloudflare Dual-Stack MTU 1280 for low-latency HD streaming' },
 ];
 
 function isMovieBoxPkg(text) {
@@ -1965,32 +1965,39 @@ export default function App() {
 
   const statusColor = busy ? COLORS.amber : connected ? COLORS.accent : COLORS.muted;
   const statusLabel = busy
-    ? connected ? 'SWITCHING' : 'VERIFYING'
-    : connected ? 'PROTECTED' : 'UNPROTECTED';
+    ? connected ? 'Switching...' : 'Connecting...'
+    : connected ? 'Protected' : 'Ready';
 
   const activeModeObj = MODE_OPTIONS.find((m) => m.id === connMode) || MODE_OPTIONS[0];
+  const isLocalAdShieldRoute =
+    (connected && adShieldActive) || (!connected && connMode === 'adshield');
 
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
 
-      {/* Top Responsive Commercial Header */}
+      {/* Clean Minimal Top Header */}
       <View style={styles.headerOuter}>
-        <View style={[styles.header, { paddingHorizontal: isCompact ? 13 : 18 }]}>
+        <View style={[styles.header, { paddingHorizontal: isCompact ? 14 : 18 }]}>
           <View style={styles.brand}>
             <Image source={require('./assets/icon.png')} style={styles.logo} />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={styles.brandText} numberOfLines={1}>
-                MyVPN
-              </Text>
-              <Text style={styles.versionSub} numberOfLines={1}>
-                v{APP_VERSION} • Global Fast Engine
-              </Text>
-            </View>
+            <Text style={styles.brandText} numberOfLines={1}>
+              MyVPN
+            </Text>
           </View>
-          <View style={[styles.statusBadge, { borderColor: statusColor }]}>
-            <View style={[styles.dot, { backgroundColor: statusColor }]} />
-            <Text style={[styles.statusBadgeText, { color: statusColor }]} numberOfLines={1}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            {(connected || busy) && (
+              <View style={[styles.dot, { backgroundColor: statusColor }]} />
+            )}
+            <Text
+              style={{
+                color: statusColor,
+                fontSize: 12.5,
+                fontWeight: '700',
+                fontFamily: 'monospace',
+              }}
+              numberOfLines={1}
+            >
               {statusLabel}
             </Text>
           </View>
@@ -2002,12 +2009,12 @@ export default function App() {
         <ScrollView
           contentContainerStyle={[
             styles.content,
-            { paddingHorizontal: isCompact ? 12 : 16, paddingTop: isCompact ? 9 : 12 },
+            { paddingHorizontal: isCompact ? 13 : 16, paddingTop: isCompact ? 10 : 14 },
           ]}
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.responsiveShell}>
-            {/* Smart Protocol Segmented Selector */}
+            {/* Clean 4-Segment Mode Switcher */}
             <View style={styles.modeWrap}>
               <View style={styles.modeTrack}>
                 {MODE_OPTIONS.map((m) => {
@@ -2029,7 +2036,7 @@ export default function App() {
                         style={[styles.modeBtnText, active && styles.modeBtnTextActive]}
                         numberOfLines={1}
                         adjustsFontSizeToFit
-                        minimumFontScale={0.8}
+                        minimumFontScale={0.82}
                       >
                         {m.label}
                       </Text>
@@ -2037,13 +2044,13 @@ export default function App() {
                   );
                 })}
               </View>
-              <Text style={styles.modeHint} numberOfLines={2}>
+              <Text style={styles.modeHint} numberOfLines={1}>
                 {activeModeObj.hint}
               </Text>
             </View>
 
-            {/* Adaptive Hero Shield Ring Button */}
-            <View style={[styles.powerWrap, { paddingVertical: isCompact ? 8 : 14 }]}>
+            {/* Spacious Hero Connect Focal Anchor */}
+            <View style={[styles.powerWrap, { paddingVertical: isCompact ? 14 : 20 }]}>
               <TouchableOpacity
                 activeOpacity={0.86}
                 disabled={busy}
@@ -2066,7 +2073,7 @@ export default function App() {
                     <>
                       <ActivityIndicator size="large" color={connected ? '#05221D' : COLORS.accent} />
                       <Text style={[styles.powerLabel, { marginTop: 9 }, connected && { color: '#05221D' }]}>
-                        CONNECTING...
+                        Connecting
                       </Text>
                     </>
                   ) : (
@@ -2092,23 +2099,36 @@ export default function App() {
                         style={[styles.powerLabel, connected && { color: '#05221D' }]}
                         numberOfLines={1}
                       >
-                        {connected ? 'DISCONNECT' : 'QUICK CONNECT'}
+                        {connected ? 'Disconnect' : 'Quick Connect'}
                       </Text>
                     </>
                   )}
                 </View>
               </TouchableOpacity>
 
-              <Text style={[styles.timer, isCompact && { fontSize: 22, marginTop: 8 }, connected && { color: COLORS.text }]}>
+              <Text
+                style={[
+                  styles.timer,
+                  isCompact && { fontSize: 23, marginTop: 10 },
+                  connected && { color: COLORS.text },
+                ]}
+              >
                 {connected ? formatDuration(elapsedMs) : '00:00:00'}
               </Text>
-              <Text style={styles.substatus} numberOfLines={2}>
+
+              <Text style={styles.substatus} numberOfLines={1}>
                 {substatus}
               </Text>
+
+              {connected && (
+                <Text style={styles.inlineSpeedText} numberOfLines={1}>
+                  ↓ {formatSpeed(rxSpeed)}  ·  ↑ {formatSpeed(txSpeed)}
+                </Text>
+              )}
             </View>
 
-            {/* Active Location & 1-Tap Hot-Switch Card */}
-            <View style={[styles.card, { marginBottom: 10, padding: isCompact ? 12 : 14 }]}>
+            {/* Surface 1: Clean Active Route Card */}
+            <View style={[styles.card, { marginBottom: 12, padding: isCompact ? 13 : 15 }]}>
               <View
                 style={[
                   styles.rowBetween,
@@ -2120,14 +2140,23 @@ export default function App() {
                   onPress={() => setTab('servers')}
                   activeOpacity={0.8}
                 >
-                  <Text style={styles.sectionEyebrow}>ACTIVE LOCATION</Text>
-                  <Text style={[styles.serverName, { marginTop: 3 }]} numberOfLines={1}>
-                    {activeProfile
-                      ? `${countryFlag(activeProfile.countryCode)} ${activeProfile.name}`
-                      : '⚡ Auto-Select Fastest Server'}
+                  <Text style={styles.serverName} numberOfLines={1}>
+                    {isLocalAdShieldRoute
+                      ? 'MovieBox Zero-Ad Shield'
+                      : activeProfile
+                        ? `${countryFlag(activeProfile.countryCode)} ${activeProfile.name}`
+                        : 'Auto-Select Fastest Location'}
                   </Text>
                   <Text style={styles.serverMeta} numberOfLines={1}>
-                    {ipText}
+                    {isLocalAdShieldRoute
+                      ? 'Local DNS Sinkhole · Direct Wi-Fi / 4G Speed'
+                      : activeProfile
+                        ? `${protocolBadgeText(activeProfile.config)}${
+                            livePings[activeProfile.id] > 0
+                              ? ` · ${livePings[activeProfile.id]} ms`
+                              : ''
+                          } · ${ipText}`
+                        : ipText}
                   </Text>
                 </TouchableOpacity>
 
@@ -2139,63 +2168,40 @@ export default function App() {
                     flexShrink: 0,
                   }}
                 >
-                  <TouchableOpacity
-                    disabled={busy || loadingFree}
-                    onPress={quickHopNextServer}
-                    style={[styles.hopBtn, isTiny && { flex: 1, alignItems: 'center' }]}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.hopBtnText} numberOfLines={1}>
-                      Hop ↻
-                    </Text>
-                  </TouchableOpacity>
+                  {!isLocalAdShieldRoute && (
+                    <TouchableOpacity
+                      disabled={busy || loadingFree}
+                      onPress={quickHopNextServer}
+                      style={[styles.hopBtn, isTiny && { flex: 1, alignItems: 'center' }]}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.hopBtnText} numberOfLines={1}>
+                        Hop
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
                     onPress={() => setTab('servers')}
                     style={[styles.changeBtn, isTiny && { flex: 1, alignItems: 'center' }]}
                     activeOpacity={0.8}
                   >
                     <Text style={styles.changeBtnText} numberOfLines={1}>
-                      Servers ›
+                      Locations ›
                     </Text>
                   </TouchableOpacity>
                 </View>
               </View>
-
-              {activeProfile && (
-                <>
-                  <View style={styles.divider} />
-                  <View style={[styles.rowBetween, { gap: 8 }]}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                      <Text style={styles.protoTag}>{protocolBadgeText(activeProfile.config)}</Text>
-                      {livePings[activeProfile.id] > 0 && (
-                        <Text
-                          style={[
-                            styles.protoTag,
-                            {
-                              color: livePings[activeProfile.id] < 180 ? COLORS.green : COLORS.amber,
-                            },
-                          ]}
-                        >
-                          ⚡ {livePings[activeProfile.id]} ms
-                        </Text>
-                      )}
-                    </View>
-                    <Text style={[styles.chipText, { flex: 1, textAlign: 'right' }]} numberOfLines={1}>
-                      {parseEndpoint(activeProfile.config)}
-                    </Text>
-                  </View>
-                </>
-              )}
             </View>
 
-            {/* Private DNS Hostname Conflict Warning (custom Private DNS bypasses on-device MovieBox custom ad rules) */}
+            {/* Conditional Private DNS Conflict Banner */}
             {privateDnsInfo.mode === 'hostname' && (
               <TouchableOpacity
                 style={[
                   styles.alertBanner,
                   {
-                    backgroundColor: 'rgba(251,191,36,0.12)',
-                    borderColor: COLORS.amber,
+                    backgroundColor: 'rgba(251,191,36,0.10)',
+                    borderColor: 'rgba(251,191,36,0.45)',
+                    marginBottom: 12,
                   },
                 ]}
                 onPress={promptDisableCustomPrivateDns}
@@ -2203,44 +2209,32 @@ export default function App() {
               >
                 <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
                   <Text style={[styles.alertTitle, { color: COLORS.amber }]} numberOfLines={1}>
-                    ⚠️ Set Android Private DNS to &quot;Automatic&quot;
+                    Set Android Private DNS to Automatic
                   </Text>
                   <Text style={styles.alertSub} numberOfLines={2}>
-                    Private DNS ({privateDnsInfo.hostname || 'Custom'}) skips MovieBox ad filters (ads.aoneroom &amp; Hisavana). Tap to fix!
+                    Custom Private DNS ({privateDnsInfo.hostname || 'Enabled'}) skips MovieBox ad filters. Tap to open DNS settings.
                   </Text>
                 </View>
-                <Text style={{ color: COLORS.amber, fontWeight: '800', fontSize: 12, flexShrink: 0 }}>
+                <Text style={{ color: COLORS.amber, fontWeight: '700', fontSize: 12, flexShrink: 0 }}>
                   Fix ›
                 </Text>
               </TouchableOpacity>
             )}
 
-            {/* 1-Tap MovieBox Zero-Ad Shield & In-App AdBlocker Card */}
-            <View
-              style={[
-                styles.card,
-                {
-                  marginBottom: 10,
-                  paddingVertical: 11,
-                  paddingHorizontal: isCompact ? 12 : 14,
-                  borderColor:
-                    (connected && adShieldActive) || dnsMode === 'adblock'
-                      ? 'rgba(0,210,180,0.48)'
-                      : COLORS.border,
-                },
-              ]}
-            >
+            {/* Surface 2: Unified Protection & Health Card (Hairline-Divided, Zero Nested Boxes) */}
+            <View style={[styles.card, { paddingVertical: 13, paddingHorizontal: isCompact ? 13 : 15 }]}>
+              {/* Row 1: MovieBox Zero-Ad Shield */}
               <View style={styles.rowBetween}>
                 <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
                   <Text style={styles.serverName} numberOfLines={1}>
-                    🎬 MovieBox Zero-Ad Shield v2
+                    MovieBox Zero-Ad Shield
                   </Text>
-                  <Text style={styles.serverMeta} numberOfLines={2}>
+                  <Text style={styles.serverMeta} numberOfLines={1}>
                     {connected && adShieldActive
-                      ? `LIVE • ${blockedAdsCount} Ads Blocked • ${dnsQueriesCount} DNS Filtered${lastBlockedHost ? ` (${lastBlockedHost})` : ''}`
+                      ? `Active · ${blockedAdsCount} ads blocked · ${dnsQueriesCount} DNS filtered`
                       : connected && !adShieldActive
-                        ? '⚠️ Standard VPN active — tap "Switch to AdFree" below to block MovieBox video & MiniGame ads!'
-                        : 'Blocks MovieBox video pre-roll ads, MiniGame, Hisavana, Eagllwin & Alibaba HTTPDNS'}
+                        ? 'Standard VPN on · Switch to AdFree for zero MovieBox ads'
+                        : 'Blocks video pre-roll, MiniGame & Hisavana ads'}
                   </Text>
                 </View>
                 <Switch
@@ -2256,30 +2250,25 @@ export default function App() {
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
-                  justifyContent: 'space-between',
-                  marginTop: 9,
-                  paddingTop: 9,
-                  borderTopWidth: 1,
-                  borderTopColor: COLORS.border,
                   gap: 8,
+                  marginTop: 10,
                 }}
               >
                 {Platform.OS === 'android' && (
                   <TouchableOpacity
                     onPress={promptCleanMovieBoxCache}
                     style={[
-                      styles.changeBtn,
+                      styles.hopBtn,
                       {
-                        paddingHorizontal: 10,
+                        paddingHorizontal: 11,
                         paddingVertical: 7,
-                        minHeight: 34,
-                        justifyContent: 'center',
+                        minHeight: 38,
                       },
                     ]}
                     activeOpacity={0.82}
                   >
-                    <Text style={styles.changeBtnText} numberOfLines={1}>
-                      🧹 Clear Ad Cache
+                    <Text style={styles.hopBtnText} numberOfLines={1}>
+                      Clear Ad Cache
                     </Text>
                   </TouchableOpacity>
                 )}
@@ -2293,17 +2282,13 @@ export default function App() {
                       flex: 1,
                       alignItems: 'center',
                       justifyContent: 'center',
-                      paddingHorizontal: 10,
-                      paddingVertical: 7,
-                      minHeight: 34,
+                      minHeight: 38,
                       backgroundColor:
                         connected && adShieldActive
-                          ? 'rgba(52,211,153,0.18)'
+                          ? COLORS.surfaceAlt
                           : connected && !adShieldActive
                             ? COLORS.amber
                             : COLORS.accent,
-                      borderWidth: connected && adShieldActive ? 1 : 0,
-                      borderColor: COLORS.green,
                     },
                   ]}
                   activeOpacity={0.85}
@@ -2316,174 +2301,65 @@ export default function App() {
                     numberOfLines={1}
                   >
                     {connected && adShieldActive
-                      ? `✓ AdFree ON (${blockedAdsCount} Blocked)`
+                      ? `AdFree Active (${blockedAdsCount} Blocked)`
                       : connected && !adShieldActive
-                        ? '⚡ Switch to 🎬 AdFree'
-                        : '🎬 Start AdFree'}
+                        ? 'Switch to AdFree'
+                        : 'Start AdFree'}
                   </Text>
                 </TouchableOpacity>
               </View>
-            </View>
 
-            {/* 1-Tap Anti-VPN Detection Stealth Bypass Card (Banking & Strict Apps) */}
-            <TouchableOpacity
-              style={[
-                styles.card,
-                styles.rowBetween,
-                {
-                  marginBottom: 10,
-                  paddingVertical: 11,
-                  paddingHorizontal: isCompact ? 12 : 14,
-                  borderColor: excludedApps.length > 0 ? 'rgba(0,210,180,0.38)' : COLORS.border,
-                },
-              ]}
-              onPress={openSplitTunnel}
-              activeOpacity={0.82}
-            >
-              <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
-                <Text style={styles.serverName} numberOfLines={1}>
-                  🕵️ Hide VPN in Banking &amp; Strict Apps
-                </Text>
-                <Text style={styles.serverMeta} numberOfLines={2}>
-                  {excludedApps.length > 0
-                    ? `${excludedApps.length} banking/strict app(s) bypassed • MovieBox stays inside Zero-Ad Shield`
-                    : 'Tap to hide VPN from JazzCash, EasyPaisa, SadaPay, HBL & banking apps'}
-                </Text>
-              </View>
-              <Text style={styles.switchText}>
-                {excludedApps.length > 0 ? `${excludedApps.length} Apps ›` : 'Manage ›'}
-              </Text>
-            </TouchableOpacity>
+              <View style={styles.divider} />
 
-            {/* Live App Unblock & Latency Verification Strip */}
-            <View style={[styles.card, { marginBottom: 10, paddingVertical: 11, paddingHorizontal: isCompact ? 11 : 14 }]}>
-              <View style={[styles.rowBetween, { marginBottom: 9, gap: 8 }]}>
-                <Text style={[styles.sectionEyebrow, { flex: 1 }]} numberOfLines={1}>
-                  LIVE APP &amp; STREAMING HEALTH
+              {/* Row 2: Banking & Strict App Stealth Bypass */}
+              <TouchableOpacity
+                style={[styles.rowBetween, { minHeight: 44, paddingVertical: 2 }]}
+                onPress={openSplitTunnel}
+                activeOpacity={0.8}
+              >
+                <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                  <Text style={styles.serverName} numberOfLines={1}>
+                    Hide VPN in Banking Apps
+                  </Text>
+                  <Text style={styles.serverMeta} numberOfLines={1}>
+                    {excludedApps.length > 0
+                      ? `${excludedApps.length} apps bypassed · MovieBox stays protected`
+                      : 'Bypass JazzCash, EasyPaisa, SadaPay & banks'}
+                  </Text>
+                </View>
+                <Text style={styles.switchText}>
+                  {excludedApps.length > 0 ? `${excludedApps.length} Apps ›` : 'Manage ›'}
                 </Text>
+              </TouchableOpacity>
+
+              <View style={styles.divider} />
+
+              {/* Row 3: Compact Inline Connection Check */}
+              <View style={[styles.rowBetween, { minHeight: 38, gap: 8 }]}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.serverName, { fontSize: 13.5 }]} numberOfLines={1}>
+                    Network Health
+                  </Text>
+                  <Text style={styles.serverMeta} numberOfLines={1}>
+                    {diagRunning
+                      ? 'Checking YouTube, Telegram & Web...'
+                      : diag.checked
+                        ? `YT ${diag.youtubeOk ? `${diag.youtubeMs}ms` : 'Blocked'} · TG ${
+                            diag.telegramOk ? `${diag.telegramMs}ms` : 'Blocked'
+                          } · Web ${diag.webOk ? `${diag.webMs}ms` : 'Offline'}`
+                        : 'YouTube · Telegram · Streaming Ready'}
+                  </Text>
+                </View>
                 <TouchableOpacity
                   onPress={runLiveDiagnostics}
                   disabled={diagRunning}
-                  activeOpacity={0.7}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  activeOpacity={0.75}
+                  style={{ minHeight: 36, justifyContent: 'center', paddingLeft: 8 }}
                 >
-                  <Text style={{ color: COLORS.accent, fontSize: 11.5, fontWeight: '700' }}>
-                    {diagRunning ? 'Testing...' : 'Verify Now ↻'}
+                  <Text style={styles.switchText}>
+                    {diagRunning ? 'Testing...' : 'Verify ›'}
                   </Text>
                 </TouchableOpacity>
-              </View>
-
-              <View style={styles.healthRow}>
-                <View style={styles.healthItem}>
-                  <Text style={styles.healthTitle} numberOfLines={1}>
-                    YouTube &amp; Social
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.8}
-                    style={[
-                      styles.healthVal,
-                      {
-                        color: diagRunning
-                          ? COLORS.amber
-                          : diag.checked
-                            ? diag.youtubeOk ? COLORS.green : COLORS.red
-                            : COLORS.muted,
-                      },
-                    ]}
-                  >
-                    {diagRunning
-                      ? '...'
-                      : diag.checked
-                        ? diag.youtubeOk ? `✓ ${diag.youtubeMs}ms` : '✕ Blocked'
-                        : connected ? 'Tap Verify' : 'YT • FB • IG'}
-                  </Text>
-                </View>
-
-                <View style={styles.healthSep} />
-
-                <View style={styles.healthItem}>
-                  <Text style={styles.healthTitle} numberOfLines={1}>
-                    Telegram
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.8}
-                    style={[
-                      styles.healthVal,
-                      {
-                        color: diagRunning
-                          ? COLORS.amber
-                          : diag.checked
-                            ? diag.telegramOk ? COLORS.green : COLORS.amber
-                            : COLORS.muted,
-                      },
-                    ]}
-                  >
-                    {diagRunning
-                      ? '...'
-                      : diag.checked
-                        ? diag.telegramOk ? `✓ ${diag.telegramMs}ms` : '✕ ISP Block'
-                        : connected ? 'Tap Verify' : 'Calls & Media'}
-                  </Text>
-                </View>
-
-                <View style={styles.healthSep} />
-
-                <View style={styles.healthItem}>
-                  <Text style={styles.healthTitle} numberOfLines={1}>
-                    18+ &amp; All Sites
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.8}
-                    style={[
-                      styles.healthVal,
-                      {
-                        color: diagRunning
-                          ? COLORS.amber
-                          : diag.checked
-                            ? diag.webOk ? COLORS.green : COLORS.red
-                            : COLORS.muted,
-                      },
-                    ]}
-                  >
-                    {diagRunning
-                      ? '...'
-                      : diag.checked
-                        ? diag.webOk ? `✓ ${diag.webMs}ms` : '✕ Offline'
-                        : connected ? 'Tap Verify' : 'Unfiltered'}
-                  </Text>
-                </View>
-              </View>
-            </View>
-
-            {/* Live Throughput Meters */}
-            <View style={styles.statsRow}>
-              <View style={[styles.card, styles.statCard, isCompact && { padding: 11 }]}>
-                <Text style={styles.statTitle} numberOfLines={1}>
-                  ↓ DOWNLOAD
-                </Text>
-                <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
-                  {formatSpeed(rxSpeed)}
-                </Text>
-                <Text style={styles.statTotal} numberOfLines={1}>
-                  Session: {formatBytes(totalRx)}
-                </Text>
-              </View>
-              <View style={[styles.card, styles.statCard, isCompact && { padding: 11 }]}>
-                <Text style={styles.statTitle} numberOfLines={1}>
-                  ↑ UPLOAD
-                </Text>
-                <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
-                  {formatSpeed(txSpeed)}
-                </Text>
-                <Text style={styles.statTotal} numberOfLines={1}>
-                  Session: {formatBytes(totalTx)}
-                </Text>
               </View>
             </View>
           </View>
@@ -3237,57 +3113,55 @@ const styles = StyleSheet.create({
   modeTrack: {
     flexDirection: 'row',
     backgroundColor: COLORS.surface,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 3,
+    borderRadius: 14,
+    padding: 4,
     gap: 4,
   },
   modeBtn: {
     flex: 1,
-    minHeight: 38,
+    minHeight: 40,
     paddingVertical: 8,
     paddingHorizontal: 4,
-    borderRadius: 9,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   modeBtnActive: {
-    backgroundColor: COLORS.accent,
+    backgroundColor: '#1E293E',
   },
   modeBtnText: {
     color: COLORS.muted,
-    fontSize: 11.5,
-    fontWeight: '700',
+    fontSize: 12,
+    fontWeight: '600',
   },
   modeBtnTextActive: {
-    color: '#05221D',
-    fontWeight: '800',
+    color: COLORS.text,
+    fontWeight: '700',
   },
   modeHint: {
     color: COLORS.muted,
-    fontSize: 11,
+    fontSize: 11.5,
     textAlign: 'center',
-    marginTop: 5,
+    marginTop: 7,
   },
-  powerWrap: { alignItems: 'center', paddingVertical: 14 },
+  powerWrap: { alignItems: 'center', paddingVertical: 18 },
   powerRing: {
     width: 172,
     height: 172,
     borderRadius: 86,
-    backgroundColor: 'rgba(148,163,184,0.06)',
+    backgroundColor: 'rgba(148,163,184,0.05)',
     borderWidth: 1,
     borderColor: 'rgba(148,163,184,0.14)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   powerRingConnected: {
-    backgroundColor: 'rgba(0,210,180,0.15)',
-    borderColor: 'rgba(0,210,180,0.42)',
+    backgroundColor: 'rgba(0,210,180,0.14)',
+    borderColor: 'rgba(0,210,180,0.38)',
   },
   powerRingBusy: {
     backgroundColor: 'rgba(251,191,36,0.12)',
-    borderColor: 'rgba(251,191,36,0.38)',
+    borderColor: 'rgba(251,191,36,0.36)',
   },
   powerBtn: {
     width: 134,
@@ -3295,7 +3169,7 @@ const styles = StyleSheet.create({
     borderRadius: 67,
     backgroundColor: COLORS.surface,
     borderWidth: 2,
-    borderColor: '#334155',
+    borderColor: '#2E3C56',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3325,9 +3199,16 @@ const styles = StyleSheet.create({
     borderLeftWidth: 3,
     borderRightWidth: 3,
   },
-  powerLabel: { fontSize: 10.5, fontWeight: '800', color: COLORS.text, marginTop: 3, letterSpacing: 0.9 },
-  timer: { fontSize: 25, fontWeight: '700', color: COLORS.muted, marginTop: 12, fontFamily: 'monospace' },
-  substatus: { fontSize: 12, color: COLORS.muted, marginTop: 3, textAlign: 'center', paddingHorizontal: 14 },
+  powerLabel: { fontSize: 11.5, fontWeight: '700', color: COLORS.text, marginTop: 3, letterSpacing: 0.3 },
+  timer: { fontSize: 26, fontWeight: '700', color: COLORS.muted, marginTop: 14, fontFamily: 'monospace' },
+  substatus: { fontSize: 12, color: COLORS.muted, marginTop: 4, textAlign: 'center', paddingHorizontal: 14 },
+  inlineSpeedText: {
+    fontSize: 12,
+    color: COLORS.accent,
+    fontWeight: '600',
+    fontFamily: 'monospace',
+    marginTop: 6,
+  },
   card: {
     backgroundColor: COLORS.surface,
     borderWidth: 1,
